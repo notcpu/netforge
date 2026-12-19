@@ -99,14 +99,21 @@ def cmd_train(args):
     import queue
     from .training import train_run
     exc_q = queue.Queue()
-    run["runtime"].setdefault("resume", not args.no_resume)
+    # `resume` is always present after backfill, so setdefault never applied
+    # and --no-resume silently did nothing.
+    if args.no_resume:
+        run["runtime"]["resume"] = False
     summary = train_run(run, exc_q)
     if args.save_config:
         cfg_mod.save_run_cfg(run, args.save_config)
     if not summary.get("ok"):
         return 1
-    print(f"\ndone in {summary['seconds']:.1f}s   "
-          f"best loss {summary['best_loss']:.4f}")
+    if summary.get("already_done"):
+        print("\nnothing to do (use --no-resume to start over)")
+        return 0
+    verb = "stopped" if summary.get("stopped") else "done"
+    print(f"\n{verb} in {summary.get('seconds', 0.0):.1f}s   "
+          f"best loss {summary.get('best_loss', float('nan')):.4f}")
     return 0
 
 

@@ -22,6 +22,8 @@ inside it.
 """
 
 import csv
+import hashlib
+import json
 import math
 import os
 import re
@@ -480,6 +482,11 @@ def stream_rows_to_tokens(rows, tok, *, field="", cap_tokens=0, cap_bytes=0,
     stop_reason = ""
     t0 = time.time()
 
+    # Documents are separated by <eos>. Without it rows were glued end to end
+    # and the model learned to run one story straight into the next; with it,
+    # it learns where text ends and sampling can stop there.
+    eos = getattr(tok, "stoi", {}).get("<eos>")
+
     sink = None
     if cache_txt_path:
         try:
@@ -513,6 +520,8 @@ def stream_rows_to_tokens(rows, tok, *, field="", cap_tokens=0, cap_bytes=0,
                 continue
 
             ids = tok.encode(text)
+            if eos is not None:
+                ids.append(eos)
             n_rows += 1
             nbytes += len(text.encode("utf-8", errors="ignore"))
             if text_chunks is not None:
@@ -810,13 +819,98 @@ def _hf_validation_eval(hf_id, tok, data_cfg, eval_cap, log):
     return ev, "split"
 
 
-def _tab_holdout(X, y):
-    """Last 10% of rows held out, or (X, y, None, None, 'none') when small."""
+def _tab_holdout(X, y, seed=1337):
+    """A random 10% of rows held out, or (X, y, None, None, 'none') when small.
+
+    Shuffled first: taking the literal last 10% meant a CSV sorted by date or
+    by label evaluated on a slice the model never saw anything like.
+    """
     n = int(X.shape[0])
     if n >= 200:
         k = max(20, n // 10)
-        return X[:n - k], y[:n - k], X[n - k:], y[n - k:], "rows"
+        perm = np.random.default_rng(seed).permutation(n)
+        tr, ev = perm[:n - k], perm[n - k:]
+        return X[tr], y[tr], X[ev], y[ev], "rows"
     return X, y, None, None, "none"
+
+
+# ---------------------------------------------------------------------------
+# Tokenized-corpus cache
+# ---------------------------------------------------------------------------
+
+# Bump whenever the ids a source produces change (v2: <eos> after every row).
+TOKEN_CACHE_VERSION = 2
+
+
+def _local_fingerprint(data_dir):
+    exts = (".parquet", ".csv", ".tsv", ".jsonl", ".jsonl.gz", ".json.gz") + _TEXT_EXT
+    out = []
+    for p in _data_files_under(data_dir, exts):
+        try:
+            st = os.stat(p)
+            out.append((os.path.relpath(p, data_dir), st.st_size, int(st.st_mtime)))
+        except OSError:
+            continue
+    return out
+
+
+def cached_tokens(cache_root, key_obj, cap_tokens, produce, log=None):
+    """Return produce()'s (data, meta, None), via an on-disk cache.
+
+    `key_obj` describes everything that decides the ids except the token cap:
+    source files (or dataset id), tokenizer, field, row/byte caps. A cached
+    pull is reused when it holds at least `cap_tokens`, or when it stopped
+    for a reason other than the token cap (the source ran out first, so a
+    re-pull could not produce more). Re-encoding a few hundred million
+    tokens with a pure-Python BPE is the slowest thing a run does; this
+    makes every run after the first start in seconds.
+    """
+    blob = json.dumps(dict(key_obj, v=TOKEN_CACHE_VERSION), sort_keys=True,
+                      default=str).encode("utf-8")
+    key = hashlib.sha1(blob).hexdigest()[:20]
+    cdir = os.path.join(cache_root or ".", ".netforge_cache")
+    path = os.path.join(cdir, f"{key}.ids.pt")
+
+    if os.path.exists(path):
+        try:
+            obj = torch.load(path, map_location="cpu", weights_only=True)
+            data, meta = obj["data"], dict(obj["meta"])
+            n = int(data.numel())
+            enough = (cap_tokens and n >= cap_tokens) or \
+                meta.get("stopped_because") != "token cap"
+            if enough:
+                data = data.to(torch.int32)
+                if cap_tokens and n > cap_tokens:
+                    data = data[:cap_tokens]
+                    meta["tokens"] = int(cap_tokens)
+                meta["token_cache"] = path
+                if log:
+                    log(f"  token cache hit: {int(data.numel()):,} tokens from "
+                        f"{os.path.relpath(path)}")
+                return data, meta, None
+            if log:
+                log(f"  token cache has {n:,} tokens, need {cap_tokens:,} - "
+                    f"re-pulling")
+        except Exception as exc:
+            append_debug(f"token cache unreadable ({exc}); rebuilding")
+
+    data, meta, text = produce()
+    try:
+        vocab_max = int(data.max()) if data.numel() else 0
+        # int16 is signed; ids < 32768 round-trip exactly and halve the file.
+        # Larger vocabs keep int32 rather than risk a silent wrap.
+        store = data.to(torch.int16) if vocab_max < 32768 else data
+        os.makedirs(cdir, exist_ok=True)
+        tmp = path + ".tmp"
+        safe_meta = json.loads(json.dumps(meta, default=str))
+        torch.save({"data": store, "meta": safe_meta}, tmp)
+        os.replace(tmp, path)
+        if log:
+            log(f"  token cache written: {os.path.getsize(path) / 1024 ** 2:,.1f} MB "
+                f"-> {os.path.relpath(path)}")
+    except Exception as exc:
+        append_debug(f"token cache write failed: {exc}")
+    return data, meta, text
 
 
 def prepare(run, log=append_error, progress_cb=None, tokenizer=None):
@@ -843,7 +937,7 @@ def prepare(run, log=append_error, progress_cb=None, tokenizer=None):
         X, y = make_synth(data_cfg.get("synth", "sin"), n, nf,
                           float(data_cfg.get("synth_noise", 0.02)), seed)
         Xn, yn, stats = standardize(X, y)
-        Xtr, ytr, Xev, yev, esrc = _tab_holdout(Xn, yn)
+        Xtr, ytr, Xev, yev, esrc = _tab_holdout(Xn, yn, seed)
         log(f"synthetic task {data_cfg.get('synth', 'sin')}: "
             f"{Xtr.shape[0]:,} rows x {Xtr.shape[1]} features"
             + (f" (+{Xev.shape[0]:,} held out)" if Xev is not None else ""))
@@ -864,7 +958,7 @@ def prepare(run, log=append_error, progress_cb=None, tokenizer=None):
         n_out = int(mcfg.get("n_outputs", 1))
         if n_out > 1 and yn.ndim == 1:
             yn = yn.reshape(-1, 1)
-        Xtr, ytr, Xev, yev, esrc = _tab_holdout(Xn, yn)
+        Xtr, ytr, Xev, yev, esrc = _tab_holdout(Xn, yn, seed)
         log(f"csv {data_cfg.get('csv_path')}: {Xtr.shape[0]:,} rows x "
             f"{Xtr.shape[1]} features, "
             f"target {data_cfg.get('csv_target', '(last col)')!r}"
@@ -906,6 +1000,20 @@ def prepare(run, log=append_error, progress_cb=None, tokenizer=None):
             max_tokens=max_tok, progress_cb=progress_cb,
             keep_text=keep, cache_txt_path=cache_txt)
 
+    use_tok_cache = bool(data_cfg.get("cache_tokens", True))
+
+    def hf_main(tok):
+        if not use_tok_cache:
+            return do_hf(tok, cap_tokens, False)
+        return cached_tokens(
+            data_cfg.get("data_dir", "data") or "data",
+            dict(src="hf", id=hf_id, subset=data_cfg.get("hf_subset", ""),
+                 split=data_cfg.get("hf_split", "train"),
+                 field=data_cfg.get("hf_field", ""), tok=tok.to_config(),
+                 rows=data_cfg.get("max_rows", 0),
+                 gb=data_cfg.get("max_gb", 0)),
+            cap_tokens, lambda: do_hf(tok, cap_tokens, False), log)
+
     if hf_id:
         if want_bpe:
             tcfg = run.get("tokenizer", {})
@@ -930,10 +1038,10 @@ def prepare(run, log=append_error, progress_cb=None, tokenizer=None):
                     log(f"  bpe: trained vocab {tok.vocab_size:,} "
                         f"(requested {req:,})")
                 del sample
-            data, meta, _ = do_hf(tok, cap_tokens, False)
+            data, meta, _ = hf_main(tok)
         else:
             tok = CharTokenizer()
-            data, meta, _ = do_hf(tok, cap_tokens, False)
+            data, meta, _ = hf_main(tok)
         eval_data, eval_source = _hf_validation_eval(
             hf_id, tok, data_cfg, eval_cap, log)
     else:
@@ -965,13 +1073,25 @@ def prepare(run, log=append_error, progress_cb=None, tokenizer=None):
                 del sample
         else:
             tok = CharTokenizer()
-        data, meta, _ = stream_local_tokens(
-            data_dir, tok,
-            field=meta.get("field", "") or data_cfg.get("hf_field", ""),
-            max_rows=int(data_cfg.get("max_rows", 0) or 0),
-            max_gb=float(data_cfg.get("max_gb", 0) or 0),
-            max_tokens=cap_tokens, progress_cb=progress_cb,
-            keep_text=False, cache_txt_path=cache_txt)
+        field = meta.get("field", "") or data_cfg.get("hf_field", "")
+
+        def local_main():
+            return stream_local_tokens(
+                data_dir, tok, field=field,
+                max_rows=int(data_cfg.get("max_rows", 0) or 0),
+                max_gb=float(data_cfg.get("max_gb", 0) or 0),
+                max_tokens=cap_tokens, progress_cb=progress_cb,
+                keep_text=False, cache_txt_path=cache_txt)
+
+        if use_tok_cache:
+            data, meta, _ = cached_tokens(
+                data_dir, dict(src="local", files=_local_fingerprint(data_dir),
+                               field=field, tok=tok.to_config(),
+                               rows=data_cfg.get("max_rows", 0),
+                               gb=data_cfg.get("max_gb", 0)),
+                cap_tokens, local_main, log)
+        else:
+            data, meta, _ = local_main()
         log(f"  {meta.get('source', '?')}: {meta.get('rows', 0):,} rows, "
             f"{meta.get('bytes', 0) / 1024 ** 2:.1f} MB "
             f"({meta.get('stopped_because', '?')})")

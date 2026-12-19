@@ -63,6 +63,32 @@ def _build_sinusoidal(n_pos, dim):
     return pe
 
 
+_ROPE_CACHE = {}
+
+
+def _rope_table(d_even, n_pos, device, dtype):
+    """cos/sin tables of shape (>= n_pos, d_even/2), cached per device/dtype.
+
+    Without the cache every attention layer rebuilt the same trig table twice
+    per forward (once for q, once for k) - 2 * n_layer exp/cos/sin launches per
+    step, and the same again for every generated token.
+    """
+    key = (d_even, str(device), dtype)
+    hit = _ROPE_CACHE.get(key)
+    if hit is not None and hit[0].size(0) >= n_pos:
+        return hit
+    n = max(int(n_pos), 256)
+    n = 1 << (n - 1).bit_length()          # grow in powers of two
+    freqs = torch.exp(
+        -math.log(10000.0)
+        * torch.arange(0, d_even, 2, device=device, dtype=torch.float32) / d_even)
+    pos = torch.arange(n, device=device, dtype=torch.float32)
+    ang = pos[:, None] * freqs[None, :]
+    hit = (torch.cos(ang).to(dtype), torch.sin(ang).to(dtype))
+    _ROPE_CACHE[key] = hit
+    return hit
+
+
 def _apply_rope(x, offset=0):
     """Rotary position embedding over the last dim.
 
@@ -79,13 +105,8 @@ def _apply_rope(x, offset=0):
     d_even = d - (d % 2)
     if d_even < 2:
         return x
-    freqs = torch.exp(
-        -math.log(10000.0)
-        * torch.arange(0, d_even, 2, device=x.device, dtype=torch.float32) / d_even
-    )
-    pos = torch.arange(offset, offset + t, device=x.device, dtype=torch.float32)
-    ang = pos[:, None] * freqs[None, :]                       # (T, d_even/2)
-    cos, sin = torch.cos(ang).to(x.dtype), torch.sin(ang).to(x.dtype)
+    cos, sin = _rope_table(d_even, offset + t, x.device, x.dtype)
+    cos, sin = cos[offset:offset + t], sin[offset:offset + t]
     # our cat() puts all evens then all odds; stack then flatten to interleave
     head, tail = x[..., :d_even], x[..., d_even:]
     x1, x2 = head[..., 0::2], head[..., 1::2]
@@ -201,7 +222,7 @@ class TinyGPT(nn.Module):
     def __init__(self, vocab_size, block_size, n_layer, n_head, embed_dim,
                  ff_mult=4, ff_dim=None, dropout=0.1, pos_encoding="learned",
                  norm_type="rmsnorm", activation="silu", tie_weights=True,
-                 loss_chunk=0):
+                 loss_chunk=0, grad_ckpt=False):
         super().__init__()
         assert pos_encoding in VALID_POS, f"choose from {VALID_POS}"
         assert norm_type in VALID_NORM, f"choose from {VALID_NORM}"
@@ -219,6 +240,10 @@ class TinyGPT(nn.Module):
         self.n_layer = cfg["n_layer"]
         self.ff_dim = cfg["ff_dim"]
         self.loss_chunk = int(loss_chunk or 0)
+        # Gradient checkpointing: keep only each block's input during forward
+        # and recompute the interior in backward. Trades ~1/3 more compute for
+        # activation memory that no longer scales with n_layer * (10d + 2f).
+        self.grad_ckpt = bool(grad_ckpt)
 
         self.tok_emb = nn.Embedding(cfg["vocab_size"], cfg["embed_dim"])
         self.pos_encoding = pos_encoding
@@ -283,36 +308,52 @@ class TinyGPT(nn.Module):
             x = x + self.pos_emb[past_len:past_len + t].unsqueeze(0).to(x.dtype)
         x = self.drop(x)
 
+        use_ckpt = (self.grad_ckpt and self.training and past_kv is None
+                    and past_len == 0 and torch.is_grad_enabled())
         if past_kv is None:
             past_kv = [(None, None)] * self.n_layer
         new_kv = []
         for blk, (pk, pv) in zip(self.blocks, past_kv):
-            x, k, v = blk(x, past_k=pk, past_v=pv, past_len=past_len)
-            new_kv.append((k, v))
+            if use_ckpt:
+                x = _ckpt(_block_hidden, blk, x, use_reentrant=False)
+                new_kv.append((None, None))
+            else:
+                x, k, v = blk(x, past_k=pk, past_v=pv, past_len=past_len)
+                new_kv.append((k, v))
 
-        logits = self.head(self.ln_f(x))
+        h = self.ln_f(x)
+        if targets is not None and self.loss_chunk and \
+                h.size(0) * h.size(1) > self.loss_chunk:
+            # Chunked head + cross-entropy. The full B*T*V logits tensor is
+            # never materialised: each chunk's logits are computed, reduced to
+            # a scalar and freed, then recomputed in backward. Callers that
+            # pass targets only ever use the loss, so logits come back None.
+            return None, self._chunked_loss(h, targets), new_kv
+
+        logits = self.head(h)
         loss = None
         if targets is not None:
             loss = self._loss(logits, targets)
         return logits, loss, new_kv
+
+    def _chunked_loss(self, h, targets):
+        flat = h.reshape(-1, h.size(-1))
+        tgt = targets.reshape(-1).long()
+        total = None
+        for i in range(0, flat.size(0), self.loss_chunk):
+            part = _ckpt(_head_ce, self.head, flat[i:i + self.loss_chunk],
+                         tgt[i:i + self.loss_chunk], use_reentrant=False) \
+                if torch.is_grad_enabled() else \
+                _head_ce(self.head, flat[i:i + self.loss_chunk],
+                         tgt[i:i + self.loss_chunk])
+            total = part if total is None else total + part
+        return total / max(1, flat.size(0))
 
     def _loss(self, logits, targets):
         flat = logits.reshape(-1, logits.size(-1))
         tgt = targets.reshape(-1)
         if tgt.dtype != torch.long:
             tgt = tgt.long()
-        if self.loss_chunk and flat.size(0) > self.loss_chunk:
-            # Chunked cross-entropy: recompute the logits per micro-batch so we
-            # never hold B*T*V in fp32 at once. Costs one extra head matmul.
-            total = flat.new_zeros((), dtype=torch.float32)
-            n = 0
-            for i in range(0, flat.size(0), self.loss_chunk):
-                chunk = flat[i:i + self.loss_chunk]
-                n_ch = chunk.size(0)
-                total = total + F.cross_entropy(
-                    chunk.float(), tgt[i:i + self.loss_chunk], reduction="sum")
-                n += n_ch
-            return total / max(1, n)
         return F.cross_entropy(flat.float(), tgt)
 
     @torch.no_grad()
@@ -331,28 +372,36 @@ class TinyGPT(nn.Module):
         a slightly stale memory - which is what sliding-window attention
         actually is.
         """
-        stop_ids = set(stop_ids or ())
-        past = [(None, None)] * self.n_layer
-        past_len = 0
+        stop_ids = set(int(i) for i in (stop_ids or ()))
+        ctx = self.block_size
+        # When the window fills, re-prefill from the last 3/4 of the context
+        # rather than sliding the cache: cached K/V carry the absolute
+        # positions they were rotated/embedded at, so evicting the front and
+        # continuing would give consecutive tokens the same position. A fresh
+        # prefill keeps positions consistent; 3/4 means one prefill per
+        # ctx/4 generated tokens instead of one per token.
+        keep = max(1, (ctx * 3) // 4)
+        past, past_len = None, 0
+        done = torch.zeros(idx.size(0), dtype=torch.bool, device=idx.device)
 
         for _ in range(int(max_new_tokens)):
-            step = idx[:, -self.block_size:]
+            if past is None:
+                feed = idx[:, -(ctx if past_len == 0 and idx.size(1) <= ctx
+                                else keep):]
+                past_len = 0
+            else:
+                feed = idx[:, -1:]           # one new token per cached step
 
-            # slide the window before feeding, so past_len + t never exceeds ctx
-            overflow = past_len + step.size(1) - self.block_size
-            if overflow > 0 and past[0][0] is not None:
-                past = [(k[:, :, overflow:, :], v[:, :, overflow:, :])
-                        for k, v in past]
-                past_len -= overflow
+            logits, _, past = self.forward(feed, past_kv=past, past_len=past_len)
+            past_len += feed.size(1)
+            if past_len >= ctx:
+                past = None                  # next step re-prefills
 
-            logits, _, past = self.forward(step, past_kv=past, past_len=past_len)
-            past_len += step.size(1)
-            logits = logits[:, -1, :] / max(1e-8, float(temperature))
+            logits = logits[:, -1, :].float() / max(1e-8, float(temperature))
             if top_k:
                 k = min(int(top_k), logits.size(-1))
                 v, _ = torch.topk(logits, k)
-                logits = torch.where(logits < v[:, -1:],
-                                     torch.full_like(logits, float("-inf")), logits)
+                logits = logits.masked_fill(logits < v[:, -1:], float("-inf"))
             if top_p:
                 sorted_logits, sorted_idx = torch.sort(logits, descending=True, dim=-1)
                 probs = F.softmax(sorted_logits, dim=-1)
@@ -363,8 +412,11 @@ class TinyGPT(nn.Module):
                 logits = torch.empty_like(logits).scatter_(-1, sorted_idx, sorted_logits)
             nxt = torch.multinomial(F.softmax(logits, dim=-1), num_samples=1)
             idx = torch.cat([idx, nxt], dim=1)
-            if nxt.item() in stop_ids:
-                break
+            if stop_ids:
+                for sid in stop_ids:
+                    done |= nxt[:, 0] == sid
+                if bool(done.all()):
+                    break
         return idx
 
     def param_summary(self):
@@ -462,7 +514,21 @@ def build_model(mcfg):
         activation=mcfg.get("activation", "silu"),
         tie_weights=bool(mcfg.get("tie_weights", True)),
         loss_chunk=int(mcfg.get("loss_chunk", 0) or 0),
+        grad_ckpt=bool(mcfg.get("gradient_checkpointing", False)),
     )
+
+
+def _ckpt(fn, *args, **kw):
+    from torch.utils.checkpoint import checkpoint
+    return checkpoint(fn, *args, **kw)
+
+
+def _block_hidden(blk, x):
+    return blk(x)[0]
+
+
+def _head_ce(head, h, tgt):
+    return F.cross_entropy(head(h).float(), tgt, reduction="sum")
 
 
 def unwrap(model):

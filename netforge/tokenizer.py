@@ -101,6 +101,10 @@ class BPETokenizer:
             ["".join(p) for p in self.merges]
         self.stoi = {s: i for i, s in enumerate(self.itos)}
         self.ranks = {p: i for i, p in enumerate(self.merges)}
+        # word -> ids. Natural text is Zipfian: a few thousand distinct words
+        # cover most of any corpus, so after warm-up nearly every word is a
+        # dict hit instead of a quadratic merge loop. Measured >10x on prose.
+        self._cache = {}
 
     @property
     def vocab_size(self):
@@ -129,21 +133,35 @@ class BPETokenizer:
             word = word[:idx] + [word[idx] + word[idx + 1]] + word[idx + 2:]
         return word
 
+    _CACHE_MAX = 500_000
+
+    def _encode_word(self, chunk):
+        # latin-1 view: one char == one byte, matching how merges were
+        # trained. A multi-byte UTF-8 character becomes several tokens,
+        # which round-trips exactly through decode().
+        fallback = self.stoi.get(chr(0), 0)
+        lat = chunk.encode("utf-8").decode("latin-1")
+        out = []
+        for piece in self._bpe(lat):
+            i = self.stoi.get(piece)
+            if i is not None:
+                out.append(i)
+            else:
+                out.extend(self.stoi.get(chr(b), fallback)
+                           for b in piece.encode("latin-1", errors="replace"))
+        return out
+
     def encode(self, text):
         ids = []
-        fallback = self.stoi.get(chr(0), 0)
+        cache = self._cache
         for chunk in _WORD_RE.findall(text):
-            # latin-1 view: one char == one byte, matching how merges were
-            # trained. A multi-byte UTF-8 character becomes several tokens,
-            # which round-trips exactly through decode().
-            lat = chunk.encode("utf-8").decode("latin-1")
-            for piece in self._bpe(lat):
-                i = self.stoi.get(piece)
-                if i is not None:
-                    ids.append(i)
-                else:
-                    ids.extend(self.stoi.get(chr(b), fallback)
-                               for b in piece.encode("latin-1", errors="replace"))
+            hit = cache.get(chunk)
+            if hit is None:
+                hit = self._encode_word(chunk)
+                if len(cache) >= self._CACHE_MAX:
+                    cache.clear()
+                cache[chunk] = hit
+            ids.extend(hit)
         return ids
 
     def decode(self, ids):

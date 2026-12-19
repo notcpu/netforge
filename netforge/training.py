@@ -85,11 +85,14 @@ def build_optimizer(model, ocfg):
 
 
 def grad_norm_of(model):
-    total = 0.0
-    for p in unwrap(model).parameters():
-        if p.grad is not None:
-            total += float(p.grad.detach().float().norm(2) ** 2)
-    return total ** 0.5
+    """Global L2 norm of all gradients, with one device sync instead of one
+    per parameter tensor (the old loop called float() on each)."""
+    grads = [p.grad.detach() for p in unwrap(model).parameters()
+             if p.grad is not None]
+    if not grads:
+        return 0.0
+    norms = torch.stack([torch.linalg.vector_norm(g.float()) for g in grads])
+    return float(torch.linalg.vector_norm(norms))
 
 
 # ---------------------------------------------------------------------------
@@ -134,6 +137,16 @@ def _train_impl(run, on_done=None):
     torch.manual_seed(int(tcfg.get("seed", 1337)))
     dev = pick_device(rcfg.get("device", "auto"))
     set_threads(rcfg.get("max_threads", 0))
+    if str(dev).startswith("cuda"):
+        # TF32 matmuls on Ampere+: a free ~2-3x on any fp32 path (small
+        # models run with AMP off, and the loss upcasts to fp32).
+        try:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+        except Exception:
+            pass
+    # memory-tab switches that change how the model runs
+    mcfg = mem_mod.runtime_model_cfg(mcfg, memcfg)
 
     # A checkpoint's embedding rows are indexed by tokenizer ids, so resuming
     # with a freshly re-trained vocabulary silently re-initialises (or worse,
@@ -218,8 +231,11 @@ def _train_impl(run, on_done=None):
     opt = build_optimizer(model, ocfg)
     steps = int(tcfg.get("steps", 2000))
     lr = float(tcfg.get("lr", 3e-3))
+    accum = max(1, int(ocfg.get("accum", 1)))
+    # The scheduler advances once per optimizer update, not per micro-batch.
+    # Giving it `steps` here meant cosine only got 1/accum of the way down.
     sched = SchedulerState(scheduler=tcfg.get("scheduler", "cosine"), lr_max=lr,
-                           total_steps=steps,
+                           total_steps=-(-steps // accum),
                            warmup_frac=float(tcfg.get("warmup_frac", 0.05)),
                            min_lr_frac=float(tcfg.get("min_lr_frac", 0.05)))
 
@@ -293,7 +309,6 @@ def _train_impl(run, on_done=None):
 
     amp_ctx, amp_dtype, scaler = autocast_ctx(dev, use_amp)
     max_gn = float(ocfg.get("max_grad_norm", 1.0))
-    accum = max(1, int(ocfg.get("accum", 1)))
     log_every = max(1, int(tcfg.get("log_every", 10)))
     eval_every = int(tcfg.get("eval_every", 100))
     sample_every = int(tcfg.get("sample_every", 250))
@@ -338,15 +353,23 @@ def _train_impl(run, on_done=None):
         if not is_text or not hasattr(unwrap(model), "generate"):
             return
         prompt = SAMPLE_PROMPTS[int(torch.randint(0, len(SAMPLE_PROMPTS), (1,)))]
+        raw = unwrap(model)
+        was_training = raw.training
+        raw.eval()                       # no dropout while sampling
         try:
             ids = torch.tensor([tok.encode(prompt)], dtype=torch.long, device=dev)
-            out = unwrap(model).generate(
-                ids, int(tcfg.get("gen_len", 120)),
-                temperature=float(tcfg.get("sample_temp", 1.0)),
-                top_k=int(tcfg.get("sample_top_k", 40)))
+            eos = getattr(tok, "stoi", {}).get("<eos>")
+            with amp_ctx:
+                out = raw.generate(
+                    ids, int(tcfg.get("gen_len", 120)),
+                    temperature=float(tcfg.get("sample_temp", 1.0)),
+                    top_k=int(tcfg.get("sample_top_k", 40)),
+                    stop_ids=[eos] if eos is not None else None)
             state.push_sample(prompt, tok.decode(out[0].tolist()))
         except Exception as exc:
             append_debug(f"sample failed: {exc}")
+        finally:
+            raw.train(was_training)
 
     # ---- main loop --------------------------------------------------------
     state.publish(status="training", total_steps=steps)
@@ -375,15 +398,17 @@ def _train_impl(run, on_done=None):
             state.log("stop requested; saving and exiting")
             save_now(model, opt, sched, step, run, tok if is_text else None)
             state.publish(status="stopped")
-            return {"ok": True, "stopped": True, "step": step}
+            return {"ok": True, "stopped": True, "step": step,
+                    "tokens": tokens_seen, "seconds": time.time() - wall0,
+                    "best_loss": best, "params": state.n_params, "device": dev}
 
         try:
             with amp_ctx:
                 x, yy = get_batch()
                 _, loss, _ = model(x, targets=yy)
-                loss = loss / accum
             if loss is None:
                 continue
+            loss = loss / accum
             if scaler:
                 scaler.scale(loss).backward()
             else:
@@ -403,9 +428,13 @@ def _train_impl(run, on_done=None):
             # and silently skip the clip on any step where the scaler grew.
             if scaler:
                 scaler.unscale_(opt)
-            gn = grad_norm_of(model)
+            # clip_grad_norm_ already computes the global norm (foreach
+            # kernels, one sync); computing it a second time was pure waste.
             if max_gn > 0:
-                torch.nn.utils.clip_grad_norm_(unwrap(model).parameters(), max_gn)
+                gn = float(torch.nn.utils.clip_grad_norm_(
+                    unwrap(model).parameters(), max_gn))
+            else:
+                gn = grad_norm_of(model)
             if scaler:
                 scaler.step(opt)
                 scaler.update()

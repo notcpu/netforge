@@ -81,7 +81,7 @@ def total_params(mcfg):
 # Activation accounting
 # ---------------------------------------------------------------------------
 
-def gpt_activation_bytes(mcfg, batch, seq, compute_bytes=2):
+def gpt_activation_bytes(mcfg, batch, seq, compute_bytes=2, checkpointing=None):
     """Saved-tensor bytes for backward, for a pre-norm decoder stack.
 
     Derived from the actual autograd graph with F.scaled_dot_product_attention,
@@ -99,10 +99,13 @@ def gpt_activation_bytes(mcfg, batch, seq, compute_bytes=2):
     nl = int(mcfg.get("n_layer", 4))
     tokens = int(batch) * int(seq)
 
-    if mcfg.get("gradient_checkpointing"):
-        # Only the block boundary input survives; each block recomputes its
-        # interior during backward. Cost: nl * d for the saved inputs.
-        per_token = nl * d
+    if checkpointing is None:
+        checkpointing = bool(mcfg.get("gradient_checkpointing"))
+    if checkpointing:
+        # Only the block boundary inputs survive; during backward one block at
+        # a time recomputes its interior, so that block's full set of saved
+        # tensors is live on top of the boundaries.
+        per_token = nl * d + (10 * d + 2 * f)
     else:
         per_token = nl * (10 * d + 2 * f)
 
@@ -196,9 +199,11 @@ def estimate(mcfg, batch=1, seq=128, *, training=True, memcfg=None,
 
     master = 0
     if amp and not param_offload:
-        master = n_params * 4
+        # ZeRO/FSDP shard the fp32 master copy with the optimizer state.
+        master = n_params * 4 / d_opt
         items.append(("master", "fp32 master weights", master,
-                      "mixed precision keeps an fp32 copy for the optimizer"))
+                      "mixed precision keeps an fp32 copy for the optimizer"
+                      + (f" /{n_dev}" if d_opt > 1 else "")))
 
     g = n_params * grad_bytes / d_grad
     items.append(("grads", "gradients", g,
@@ -215,28 +220,31 @@ def estimate(mcfg, batch=1, seq=128, *, training=True, memcfg=None,
                   + (f" /{n_dev}" if d_opt > 1 else "")))
 
     # --- activations -------------------------------------------------------
-    ckpt = bool(memcfg.get("gradient_checkpointing"))
+    ckpt = bool(memcfg.get("gradient_checkpointing")
+                or mcfg.get("gradient_checkpointing"))
     max_logit_batch = int(memcfg.get("max_logit_batch", 0) or 0)
-    lb = int(batch)
-    if fam == "gpt" and max_logit_batch and batch * seq > max_logit_batch:
-        # Chunked cross-entropy: recompute logits per micro-chunk instead of
-        # materialising the whole thing. The activation cost is unchanged, only
-        # the peak logits tensor shrinks.
-        lb = max(1, max_logit_batch // max(1, seq))
+    # Chunked cross-entropy: the model computes head + CE over
+    # `max_logit_batch` tokens at a time and recomputes them in backward, so
+    # the peak logits tensor is one chunk. Activations are unchanged.
+    logit_tokens = int(batch) * int(seq)
+    chunked = fam == "gpt" and max_logit_batch and logit_tokens > max_logit_batch
+    if chunked:
+        logit_tokens = max_logit_batch
 
     if fam == "gpt":
-        act = gpt_activation_bytes(mcfg, lb, seq, compute_bytes)
+        act = gpt_activation_bytes(mcfg, batch, seq, compute_bytes,
+                                   checkpointing=ckpt)
         act_note = "checkpointed" if ckpt else "saved for backward"
     else:
-        act = mlp_activation_bytes(mcfg, lb, seq, compute_bytes)
-        act_note = f"{lb * seq:,} rows"
+        act = mlp_activation_bytes(mcfg, batch, seq, compute_bytes)
+        act_note = f"{int(batch) * int(seq):,} rows"
     items.append(("activations", "activations", act, act_note))
 
-    lg = logits_bytes(mcfg, lb, seq, compute_bytes)
+    lg = logits_bytes(mcfg, 1, logit_tokens, compute_bytes)
     if lg:
-        note = f"{lb} x {seq} x {vocab_hint(mcfg):,} vocab"
-        if lb != int(batch):
-            note += f" (chunked from {batch})"
+        note = (f"{logit_tokens:,}-token chunk x {vocab_hint(mcfg):,} vocab "
+                f"(of {int(batch) * int(seq):,})" if chunked else
+                f"{batch} x {seq} x {vocab_hint(mcfg):,} vocab")
         items.append(("logits", "logits + loss", lg, note))
 
     # --- fixed overheads ---------------------------------------------------
@@ -265,7 +273,12 @@ def estimate(mcfg, batch=1, seq=128, *, training=True, memcfg=None,
     if param_offload and master:
         offloaded += master
 
-    per_device = (total - offloaded) / n_dev if sharding != "none" else total - offloaded
+    # Every item above is already per-device: sharded states were divided by
+    # their own divisor, ddp replicates, and `batch` is the per-device
+    # micro-batch. Dividing the total by n_dev again (as this used to) made a
+    # zero3 run look n_dev times smaller than it is - an optimistic estimate,
+    # which is the one kind this module must never produce.
+    per_device = total - offloaded
 
     return {
         "n_params": n_params,
@@ -426,6 +439,19 @@ def _suggest_devices(est, inv):
 # Measurement - run the real thing and compare
 # ---------------------------------------------------------------------------
 
+def runtime_model_cfg(mcfg, memcfg=None):
+    """The model cfg as the trainer builds it: memory-tab switches that change
+    how the model runs (gradient checkpointing, chunked logits) folded in."""
+    mc = dict(mcfg)
+    memcfg = memcfg or {}
+    if memcfg.get("gradient_checkpointing"):
+        mc["gradient_checkpointing"] = True
+    mlb = int(memcfg.get("max_logit_batch", 0) or 0)
+    if mlb and not mc.get("loss_chunk"):
+        mc["loss_chunk"] = mlb
+    return mc
+
+
 def measure(mcfg, batch=1, seq=128, *, training=True, memcfg=None,
             optimizer="adamw", model=None):
     """Allocate a real model (or use `model`) and read the actual allocator.
@@ -449,7 +475,8 @@ def measure(mcfg, batch=1, seq=128, *, training=True, memcfg=None,
     try:
         if model is None:
             from .model import build_model
-            model = build_model(mcfg)
+            mc = runtime_model_cfg(mcfg, memcfg)
+            model = build_model(mc)
         model = model.to(dev)
 
         weight_bytes = _dtype_bytes((memcfg or {}).get("dtype", mcfg.get("dtype", "fp32")))
@@ -498,7 +525,15 @@ def measure(mcfg, batch=1, seq=128, *, training=True, memcfg=None,
             else:
                 x = torch.randn(int(batch), int(mcfg.get("n_features", 8)), device=dev)
                 t = torch.randn(int(batch), int(mcfg.get("n_outputs", 1)), device=dev)
-            _, loss, _ = model(x, targets=t)
+            amp = _dtype_bytes((memcfg or {}).get("compute_dtype", "bf16")) < 4
+            if dev == "cuda" and amp:
+                from .device_utils import amp_dtype_for
+                ctx = torch.amp.autocast("cuda", dtype=amp_dtype_for(dev))
+            else:
+                import contextlib
+                ctx = contextlib.nullcontext()
+            with ctx:
+                _, loss, _ = model(x, targets=t)
             loss.backward()
             opt.step()
             opt.zero_grad(set_to_none=True)

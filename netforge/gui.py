@@ -792,6 +792,9 @@ class Launcher:
                        dict(hint="off by default — writes GBs otherwise")),
                    ("bytes/token", "data.bytes_per_token",
                     dict(hint="0 = measured table (parquet 0.62 / char)")))
+        self._pair(f, ("cache tokens", "data.cache_tokens",
+                       dict(hint="reuse the tokenized corpus next run "
+                                 "(~2 B/token on disk)")))
         self.budget_lbl = tk.StringVar(value="")
         ttk.Label(f, textvariable=self.budget_lbl, style="Muted.TLabel",
                   wraplength=700, justify="left").grid(

@@ -104,6 +104,11 @@ def default_data_cfg():
         # writes nothing, and enabling this can put gigabytes next to your
         # checkpoint without warning.
         "cache_text": False,
+        # Cache the *tokenized* corpus (uint16/int32 ids) under
+        # <data_dir>/.netforge_cache so the next run skips re-encoding it.
+        # 2 bytes/token below a 65k vocab. Keyed on source files, tokenizer
+        # and caps; a bigger cached pull is reused for a smaller budget.
+        "cache_tokens": True,
         # tabular (CSV) for the mlp family
         "csv_path": "",
         "csv_target": "",
