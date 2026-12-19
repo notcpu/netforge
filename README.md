@@ -33,12 +33,13 @@ python netforge.py fit                  # what fits on this machine
 python netforge.py device
 ```
 
-## Two model families, one trainer
+## Three model families, one trainer
 
 | | family | shape | param range |
 |---|---|---|---|
 |  | `mlp` | plain feedforward, regression or classification | 41 → 500M |
 |  | `gpt` | decoder-only transformer, KV-cached generation | 300 → 70B+ |
+|  | `dsna` | event-driven spiking network that rewires itself (experimental) | 100 → 1M+ synapses |
 
 Both expose `forward(x, targets) -> (out, loss, kv)` and are driven by the same
 loop. From the optimizer step onward the training loop does not branch at all.
@@ -47,6 +48,33 @@ loop. From the optimizer step onward the training loop does not branch at all.
 procedural toy tasks (sin, xor, moons, spiral, blobs) so you can train a
 37-parameter MLP on synthetic data with zero downloads and zero setup. The arch
 solver goes down to 41 parameters.
+
+## DSNA: a network that rewires itself (experimental)
+
+`model.family = "dsna"` is a different kind of model. It is a population of
+leaky integrate-and-fire neurons with no layers. Any neuron can connect to any
+other through a directed synapse with its own weight and delay. Signals travel
+through an event queue, and the network changes its own wiring as it runs:
+STDP and Hebbian rules adjust weights, homeostasis adjusts thresholds,
+correlated activity grows new synapses, and weak ones are pruned. A linear
+readout trained by SGD turns activity into predictions. It is the only
+gradient-trained part, and gradients never reach the recurrent network.
+
+![dsna viewer](shots/7_dsna.png)
+
+```bash
+python netforge.py train --set model.family=dsna --set data.synth=circle
+python netforge.py dsna exp all          # six experiments, each with a control
+python netforge.py dsna viz              # live viewer: spikes, signals, new/pruned synapses
+python netforge.py dsna bench
+python -m unittest discover -s tests -p "test_dsna_*.py"
+```
+
+It uses the same `run_cfg`, dataset loader, SharedState, Monitor tab, stop
+button and atomic checkpoints as the other families, and lives in
+`netforge/dsna/`. Design, the math for every rule, results, benchmarks and
+limitations are in [`docs/DSNA.md`](docs/DSNA.md). It is a
+computational-neuroscience experiment, not a claim about awareness.
 
 ## The memory model
 
@@ -263,6 +291,22 @@ netforge/
   lr_schedule.py       warmup + cosine/linear/constant/WSD
   device_utils.py      device / AMP / pinning
    logging_utils.py     thread-safe log + shutdown flag
+  dsna/                spiking self-organizing family (see docs/DSNA.md)
+    network.py         the engine: Network.step()
+    neurons.py         LIF, struct-of-arrays state, pluggable models
+    synapses.py        sparse directed store, CSR cache, O(1) add/remove
+    scheduler.py       timing-wheel event queue
+    learning.py        STDP (direct / reward-gated), Oja, decay, homeostasis
+    structural.py      formation + pruning with costs and caps
+    encoding.py        input encoders, readout decoder
+    metrics.py         rates, density, clustering, modularity, synchrony
+    trainer.py         run_cfg integration
+    checkpoint.py      bit-exact save/resume
+    experiments.py     the six experiments
+    bench.py           throughput / latency / memory
+    viz.py             tkinter viewer + snapshot browser
+docs/DSNA.md           design, math, results
+tests/test_dsna_*.py   59 tests (unittest)
 ```
 Test scripts and tab screenshots were removed during cleanup; `shots/` now
 holds only freshly retaken lightweight tab captures (`1_model.png`,

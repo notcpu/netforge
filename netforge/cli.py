@@ -14,6 +14,7 @@ Subcommands:
   fit          what batch/context fits on this machine
   device       what hardware was detected
   ckpt         inspect a checkpoint
+  dsna         spiking-network tools: exp | bench | viz | info (docs/DSNA.md)
 """
 
 import argparse
@@ -63,6 +64,9 @@ def _apply_overrides(run, pairs):
 
 def cmd_train(args):
     run = _apply_overrides(_load(args.config), args.set)
+    if args.solve and run["model"]["family"] == "dsna":
+        raise SystemExit("--solve does not apply to the dsna family; set "
+                         "dsna.n_neurons and dsna.init.out_degree instead")
     if args.solve:
         fam = run["model"]["family"]
         try:
@@ -207,6 +211,45 @@ def cmd_ckpt(args):
     return 0 if info["ok"] else 1
 
 
+def cmd_dsna(args):
+    """DSNA tools. Training itself goes through `train` with model.family=dsna."""
+    action = getattr(args, "dsna_cmd", None)
+    if action == "exp":
+        from .dsna import experiments
+        res = experiments.run(args.name, seed=args.seed, quick=args.quick)
+        text = json.dumps(res, indent=2, default=str)
+        print(text)
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        return 0
+    if action == "bench":
+        from .dsna import bench
+        sizes = tuple(int(s) for s in args.sizes.split(","))
+        print(bench.format_table(bench.run(sizes, args.ticks)))
+        return 0
+    if action == "viz":
+        from .dsna.viz import launch
+        run = _apply_overrides(_load(args.config), args.set) if args.config or args.set else None
+        launch(run["dsna"] if run else None, snapshots=args.snapshots, seed=args.seed)
+        return 0
+    if action == "info":
+        run = _apply_overrides(_load(args.config), args.set)
+        run["model"]["family"] = "dsna"
+        run = cfg_mod._backfill(run)
+        errs = cfg_mod.validate_run_cfg(run)
+        for e in errs:
+            print(f"config error: {e}", file=sys.stderr)
+        d = run["dsna"]
+        print(f"neurons     {d['n_neurons']:,}  ({d['inhibitory_fraction']:.0%} inhibitory)")
+        print(f"synapses    ~{arch_mod.estimate_params(run['model']):,} incl. readout "
+              f"(init out-degree {d['init']['out_degree']}, cap {d['synapse']['max_out']})")
+        print("memory      " + "\n            ".join(memory_one_line(run, 1)))
+        return 1 if errs else 0
+    print("usage: netforge dsna {exp,bench,viz,info} ...  (see --help)")
+    return 1
+
+
 # ---------------------------------------------------------------------------
 
 def build_parser():
@@ -262,6 +305,27 @@ def build_parser():
     c = sub.add_parser("ckpt", help="inspect a checkpoint")
     c.add_argument("path")
     c.set_defaults(func=cmd_ckpt)
+
+    ds = sub.add_parser("dsna", help="dynamic self-organizing spiking network tools")
+    ds.set_defaults(func=cmd_dsna)
+    dsub = ds.add_subparsers(dest="dsna_cmd")
+    from .dsna.experiments import EXPERIMENTS
+    e = dsub.add_parser("exp", help="run a Phase-10 experiment")
+    e.add_argument("name", choices=sorted(EXPERIMENTS) + ["all"])
+    e.add_argument("--quick", action="store_true", help="smaller, faster version")
+    e.add_argument("--seed", type=int, default=0)
+    e.add_argument("--out", metavar="PATH", help="also write the JSON result here")
+    b = dsub.add_parser("bench", help="throughput / latency / memory benchmarks")
+    b.add_argument("--sizes", default="1000,5000,20000")
+    b.add_argument("--ticks", type=int, default=500)
+    v = dsub.add_parser("viz", help="live network viewer / snapshot browser")
+    v.add_argument("--config")
+    v.add_argument("--set", action="append")
+    v.add_argument("--snapshots", metavar="DIR", help="browse .npz snapshots from training")
+    v.add_argument("--seed", type=int, default=0)
+    i = dsub.add_parser("info", help="validate a dsna config and print estimates")
+    i.add_argument("--config")
+    i.add_argument("--set", action="append")
 
     return p
 

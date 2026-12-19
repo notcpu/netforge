@@ -18,7 +18,7 @@ import os
 # new activation or norm type is a one-line change in exactly one place.
 # ---------------------------------------------------------------------------
 
-MODEL_FAMILIES = ("mlp", "gpt")
+MODEL_FAMILIES = ("mlp", "gpt", "dsna")
 TASKS = ("synthetic", "text", "tabular")
 
 DTYPES = {
@@ -192,7 +192,14 @@ def default_run_cfg():
         "memory": default_memory_cfg(),
         "runtime": default_runtime_cfg(),
         "ui": {"theme": "dark", "refresh_hz": 6},
+        # only read when model.family == "dsna" (see docs/DSNA.md)
+        "dsna": _default_dsna(),
     }
+
+
+def _default_dsna():
+    from .dsna.config import default_dsna_cfg
+    return default_dsna_cfg()
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +226,15 @@ def validate_model_cfg(cfg):
     fam = cfg.get("family", "gpt")
     if fam not in MODEL_FAMILIES:
         errs.append(f"unknown model family {fam!r} (choose from {MODEL_FAMILIES})")
+        return errs
+
+    if fam == "dsna":
+        # topology lives in run["dsna"]; the model section only carries the
+        # data widths, which are corrected from the dataset at train time
+        if _as_int(cfg.get("n_features"), 0) < 1:
+            errs.append("n_features must be >= 1")
+        if _as_int(cfg.get("n_outputs"), 1) < 1:
+            errs.append("n_outputs must be >= 1")
         return errs
 
     dim = _as_int(cfg.get("embed_dim"), 0)
@@ -300,6 +316,11 @@ def validate_run_cfg(run):
         errs.append("text task needs either hf_dataset or data_dir")
     if data.get("task") == "tabular" and not data.get("csv_path"):
         errs.append("tabular task needs csv_path")
+    if run["model"]["family"] == "dsna":
+        from .dsna.config import validate_dsna_cfg
+        if data.get("task") == "text":
+            errs.append("the dsna family trains on synthetic or tabular tasks, not text")
+        errs += validate_dsna_cfg(run.get("dsna"))
     gb = _as_float(data.get("max_gb"), 0)
     if gb < 0:
         errs.append("max_gb must be >= 0 (0 = unlimited)")
@@ -399,6 +420,14 @@ def _backfill(run):
     mem["num_devices"] = max(1, _as_int(mem.get("num_devices"), 1))
     mem["max_logit_batch"] = max(0, _as_int(mem.get("max_logit_batch"), 0))
 
+    # Estimators (arch.estimate_params, memory.estimate) receive only the
+    # model section. For dsna they need the topology, so the model section
+    # carries a *reference* to run["dsna"] - run["dsna"] stays the single
+    # source of truth and save_run_cfg strips the reference.
+    m.pop("dsna", None)
+    if m.get("family") == "dsna":
+        m["dsna"] = out["dsna"]
+
     return out
 
 
@@ -417,6 +446,9 @@ def save_run_cfg(run, path):
     d = os.path.dirname(os.path.abspath(path))
     if d:
         os.makedirs(d, exist_ok=True)
+    if isinstance(run, dict) and isinstance(run.get("model"), dict) \
+            and "dsna" in run["model"]:
+        run = dict(run, model={k: v for k, v in run["model"].items() if k != "dsna"})
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(run, fh, indent=2)
     os.replace(tmp, path)

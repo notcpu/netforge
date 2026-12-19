@@ -137,8 +137,22 @@ def estimate_mlp_params(n_features, hidden, n_outputs):
     return int(total)
 
 
+def estimate_dsna_params(mcfg, dsna_cfg=None):
+    """Synapses after initialisation + the linear readout. A DSNA's synapse
+    count changes during training (structural plasticity); this is the start."""
+    from .dsna.config import backfill_dsna_cfg, estimate_synapses
+    d = backfill_dsna_cfg(dsna_cfg if dsna_cfg is not None else mcfg.get("dsna"))
+    n = int(d["n_neurons"])
+    k = max(1, int(round(n * float(d["io"]["readout_fraction"]))))
+    f = k * (2 if d["io"]["features"] == "counts+potential" else 1)
+    n_out = max(1, int(mcfg.get("n_outputs", 1)))
+    return estimate_synapses(d) + f * n_out + n_out
+
+
 def estimate_params(mcfg):
     """Dispatch to the right estimator for a model cfg dict."""
+    if mcfg.get("family") == "dsna":
+        return estimate_dsna_params(mcfg)
     if mcfg.get("family") == "mlp":
         return estimate_mlp_params(mcfg.get("n_features", 8),
                                    mcfg.get("hidden") or [], mcfg.get("n_outputs", 1))
@@ -157,6 +171,9 @@ def estimate_params(mcfg):
 
 def param_breakdown(mcfg):
     """Per-component param counts so the GUI can show where the memory goes."""
+    if mcfg.get("family") == "dsna":
+        n = estimate_dsna_params(mcfg)
+        return [("synapses + readout", n)], n
     if mcfg.get("family") == "mlp":
         widths = [int(mcfg.get("n_features", 8))] + \
                  _as_hidden(mcfg.get("hidden") or []) + \
@@ -390,6 +407,9 @@ def suggest_arch(target, family="gpt", block_size=512, vocab_size=51200,
     """
     if family not in MODEL_FAMILIES:
         raise ValueError(f"unknown model family {family!r} (choose from {MODEL_FAMILIES})")
+    if family == "dsna":
+        raise ValueError("the dsna family is sized by dsna.n_neurons / dsna.init."
+                         "out_degree, not by a parameter target")
     if family == "mlp":
         out = suggest_mlp(target, n_features=n_features, n_outputs=n_outputs)
         out["family"] = "mlp"

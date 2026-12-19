@@ -107,6 +107,14 @@ def train_run(run, exception_queue=None, on_done=None):
     from . import logging_utils
 
     try:
+        if (run.get("model") or {}).get("family") == "dsna":
+            # a spiking graph has no nn.Module / optimizer; its own loop,
+            # same error handling, same summary shape
+            errs = validate_run_cfg(run)
+            if errs:
+                raise ValueError("; ".join(errs))
+            from .dsna.trainer import train_dsna
+            return train_dsna(run, on_done=on_done)
         return _train_impl(run, on_done=on_done)
     except Exception:
         tb = traceback.format_exc()

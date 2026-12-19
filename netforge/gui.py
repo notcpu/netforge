@@ -598,8 +598,9 @@ class Launcher:
             row=self._prow, column=0, columnspan=2, sticky="w",
             padx=10, pady=(10, 2))
         self._prow += 1
-        self._pair(tab, ("family", "model.family", dict(values=("gpt", "mlp"))),
-                   ("gpt = decoder-only transformer\nmlp = plain feedforward net",
+        self._pair(tab, ("family", "model.family", dict(values=cfg_mod.MODEL_FAMILIES)),
+                   ("gpt = decoder-only transformer\nmlp = plain feedforward net\n"
+                    "dsna = self-organizing spiking network (docs/DSNA.md)",
                     None))
         self._prow += 1
 
@@ -677,6 +678,37 @@ class Launcher:
         restore()
         self._prow += 1
 
+        # --- DSNA frame
+        self.dsna_frame = tk.LabelFrame(tab, text="  dynamic self-organizing network  ",
+                                        bg=BG, fg=TEXT, font=ui(9, "bold"),
+                                        bd=1, relief="flat")
+        self.dsna_frame.grid(row=self._prow, column=0, columnspan=2,
+                             sticky="nsew", padx=10, pady=4)
+        restore = self._subframe(self.dsna_frame)
+        f = self.dsna_frame
+        self._pair(f, ("n_neurons", "dsna.n_neurons"),
+                   ("inhibitory frac", "dsna.inhibitory_fraction"))
+        self._pair(f, ("init out-degree", "dsna.init.out_degree"),
+                   ("locality", "dsna.init.locality",
+                    dict(hint="exp(-d/locality) wiring bias; 0 = uniform")))
+        self._pair(f, ("max out / neuron", "dsna.synapse.max_out"),
+                   ("max in / neuron", "dsna.synapse.max_in"))
+        self._pair(f, ("STDP", "dsna.learning.stdp.enabled"),
+                   ("STDP mode", "dsna.learning.stdp.mode",
+                    dict(values=("direct", "reward"))))
+        self._pair(f, ("structural plasticity", "dsna.structural.enabled"),
+                   ("homeostasis", "dsna.learning.homeostasis.enabled"))
+        self._pair(f, ("encoder", "dsna.io.encoder",
+                       dict(values=("rate", "population", "current"))),
+                   ("ticks / sample", "dsna.io.present_ticks"))
+        self._pair(f, ("snapshot every", "dsna.log.snapshot_every",
+                       dict(hint="steps; 0 = off (for the viewer)")))
+        ttk.Button(f, text="open network view", command=self.on_dsna_view).grid(
+            row=self._prow, column=0, columnspan=2, sticky="w", padx=16, pady=(2, 8))
+        self._prow += 1
+        restore()
+        self._prow += 1
+
         ttk.Label(tab, text="TOKENIZER", style="Card.TLabel").grid(
             row=self._prow, column=0, columnspan=2, sticky="w",
             padx=10, pady=(14, 2))
@@ -690,12 +722,38 @@ class Launcher:
 
     def _apply_family(self):
         fam = str(self._get("model.family", "gpt"))
-        if fam == "mlp":
-            self.gpt_frame.grid_remove()
-            self.mlp_frame.grid()
-        else:
-            self.mlp_frame.grid_remove()
-            self.gpt_frame.grid()
+        frames = {"gpt": self.gpt_frame, "mlp": self.mlp_frame,
+                  "dsna": self.dsna_frame}
+        for name, fr in frames.items():
+            if name == (fam if fam in frames else "gpt"):
+                fr.grid()
+            else:
+                fr.grid_remove()
+
+    def on_dsna_view(self):
+        """Open the DSNA viewer as its own process with the current settings.
+        Separate process: the viewer runs its own simulation and must never
+        block or share state with the trainer."""
+        import subprocess
+        import tempfile
+        try:
+            self._collect()
+            run = cfg_mod._backfill(self.run)
+            fd, path = tempfile.mkstemp(suffix=".dsna.run.json")
+            os.close(fd)
+            cfg_mod.save_run_cfg(run, path)
+            entry = os.path.join(os.path.dirname(os.path.dirname(
+                os.path.abspath(__file__))), "netforge.py")
+            cmd = [sys.executable, entry, "dsna", "viz", "--config", path]
+            ck = os.path.splitext(run["runtime"].get("checkpoint", ""))[0] + "_snapshots"
+            if os.path.isdir(ck) and messagebox.askyesno(
+                    "Network view", f"Browse the training snapshots in\n{ck}?\n\n"
+                                    "No = open a live demo network instead."):
+                cmd = [sys.executable, entry, "dsna", "viz", "--snapshots", ck]
+            subprocess.Popen(cmd)
+            self.status("network view opened")
+        except Exception:
+            self._oops("dsna view")
 
     # -- Data tab -----------------------------------------------------------
 

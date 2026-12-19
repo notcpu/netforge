@@ -166,6 +166,9 @@ def estimate(mcfg, batch=1, seq=128, *, training=True, memcfg=None,
     memcfg = dict(memcfg or {})
     memcfg.update({k: v for k, v in overrides.items() if v is not None})
 
+    if mcfg.get("family") == "dsna":
+        return estimate_dsna(mcfg, batch)
+
     n_params = total_params(mcfg)
     fam = mcfg.get("family", "gpt")
 
@@ -182,6 +185,7 @@ def estimate(mcfg, batch=1, seq=128, *, training=True, memcfg=None,
 
     if not training:
         return _estimate_inference(mcfg, batch, seq, memcfg, weight_bytes, n_dev)
+
 
     # --- sharding divisors -------------------------------------------------
     # ddp replicates everything; zero2/FSDP shard grads+optimizer; zero3 shards
@@ -291,6 +295,43 @@ def estimate(mcfg, batch=1, seq=128, *, training=True, memcfg=None,
         "per_device_note": f"sharded across {n_dev} device(s) via {sharding}"
                            if sharding != "none" else "single device",
     }
+
+
+def estimate_dsna(mcfg, batch=1):
+    """Host-RAM estimate for a DSNA network (event-driven, CPU, numpy).
+
+    Byte counts mirror the dtypes in dsna/neurons.py and dsna/synapses.py.
+    The per-synapse dict entries (out_map + in_map) dominate at small sizes.
+    Synapse count is the post-initialisation count; structural plasticity
+    can move it up to n_neurons * max_out.
+    """
+    from .dsna.config import backfill_dsna_cfg, estimate_synapses
+    d = backfill_dsna_cfg(mcfg.get("dsna"))
+    n = int(d["n_neurons"])
+    e = estimate_synapses(d)
+    e_max = n * int(d["synapse"]["max_out"])
+    neuron_b = n * (13 * 8 + 1 + 8 * int(d["space_dims"]))
+    syn_arr = 4 + 4 + 8 + 2 + 1 + 4 + 8 + 8 + 8 + 8          # per slot, see FIELDS
+    syn_b = int(e * 1.25) * syn_arr                           # pool slack
+    dict_b = 2 * e * 100 + 2 * n * 64
+    k = max(1, int(round(n * float(d["io"]["readout_fraction"]))))
+    feats = k * (2 if d["io"]["features"] == "counts+potential" else 1)
+    n_out = max(1, int(mcfg.get("n_outputs", 1)))
+    readout_b = (feats * n_out + 2 * feats) * 8 + batch * feats * 8
+    # pending events ~ spikes/tick * fan-out * mean delay; budget generously
+    queue_b = int(n * 0.05 * max(1, e / max(1, n)) * d["synapse"]["max_delay"] * 12)
+    items = [("neurons", "neuron state", neuron_b, f"{n:,} neurons x {neuron_b // max(1, n)}B"),
+             ("synapses", "synapse pool", syn_b, f"{e:,} synapses x {syn_arr}B (+25% slack)"),
+             ("adjacency", "adjacency dicts", dict_b, "out_map + in_map"),
+             ("queue", "event queue", queue_b, "timing wheel, typical load"),
+             ("readout", "readout", readout_b, f"{feats:,} features -> {n_out}")]
+    total = sum(i[2] for i in items)
+    growth = (e_max - e) * (syn_arr + 200) if e_max > e else 0
+    return {"n_params": e + feats * n_out + n_out, "items": items, "total": total,
+            "peak": total + growth, "transient": growth, "offloaded": 0,
+            "per_device": total,
+            "per_device_note": f"host RAM; up to +{fmt_bytes(growth)} if every "
+                               f"neuron grows to max_out"}
 
 
 def _estimate_inference(mcfg, batch, seq, memcfg, weight_bytes, n_dev):
@@ -452,6 +493,23 @@ def runtime_model_cfg(mcfg, memcfg=None):
     return mc
 
 
+def measure_dsna(mcfg):
+    """Build the network for real and report its arrays + peak Python heap."""
+    import tracemalloc
+    try:
+        from .dsna.network import Network
+        tracemalloc.start()
+        net = Network(mcfg.get("dsna"), seed=0)
+        net.run(200)
+        _, peak = tracemalloc.get_traced_memory()
+        return {"device": "cpu", "peak": int(peak), "allocated": int(net.nbytes()),
+                "reserved": int(peak), "n_params": int(net.n_synapses())}
+    except MemoryError as exc:
+        return {"error": f"out of memory: {exc}"}
+    finally:
+        tracemalloc.stop()
+
+
 def measure(mcfg, batch=1, seq=128, *, training=True, memcfg=None,
             optimizer="adamw", model=None):
     """Allocate a real model (or use `model`) and read the actual allocator.
@@ -460,6 +518,8 @@ def measure(mcfg, batch=1, seq=128, *, training=True, memcfg=None,
     of memory. Never raises - an OOM here is a normal outcome that the GUI
     wants to display, not an exception it has to survive.
     """
+    if mcfg.get("family") == "dsna":
+        return measure_dsna(mcfg)
     try:
         import torch
     except Exception as exc:

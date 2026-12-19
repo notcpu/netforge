@@ -133,7 +133,8 @@ class Charts:
             ys = [p[1] for p in gh]
             if ys:
                 ax.plot(xs, ys, color=ACCENT2, linewidth=0.9, label="grad norm")
-                ax.set_yscale("log")
+                if any(y > 0 for y in ys):      # dsna has no gradients: all zero
+                    ax.set_yscale("log")
             ax2 = ax.twinx()
             ax2.plot([p[0] for p in lh], [p[1] for p in lh], color=ACCENT,
                      linewidth=0.8, alpha=0.6)

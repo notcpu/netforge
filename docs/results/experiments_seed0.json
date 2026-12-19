@@ -1,0 +1,242 @@
+{
+  "propagation": {
+    "neurons": 1000,
+    "seeded": 30,
+    "sweep": [
+      {
+        "w_mean": 0.2,
+        "reached_frac": 0.03,
+        "latency_mean": 0.0,
+        "peak_spikes": 30,
+        "last_active_tick": 0,
+        "saturation_events": 0,
+        "events_per_sec": 288623
+      },
+      {
+        "w_mean": 0.35,
+        "reached_frac": 0.031,
+        "latency_mean": 0.1,
+        "peak_spikes": 30,
+        "last_active_tick": 3,
+        "saturation_events": 0,
+        "events_per_sec": 320827
+      },
+      {
+        "w_mean": 0.5,
+        "reached_frac": 0.898,
+        "latency_mean": 73.71,
+        "peak_spikes": 100,
+        "last_active_tick": 199,
+        "saturation_events": 119,
+        "events_per_sec": 3994664
+      },
+      {
+        "w_mean": 0.65,
+        "reached_frac": 0.908,
+        "latency_mean": 19.53,
+        "peak_spikes": 100,
+        "last_active_tick": 199,
+        "saturation_events": 186,
+        "events_per_sec": 4531323
+      },
+      {
+        "w_mean": 0.8,
+        "reached_frac": 0.922,
+        "latency_mean": 19.59,
+        "peak_spikes": 100,
+        "last_active_tick": 199,
+        "saturation_events": 189,
+        "events_per_sec": 4791831
+      },
+      {
+        "w_mean": 1.0,
+        "reached_frac": 0.927,
+        "latency_mean": 15.84,
+        "peak_spikes": 100,
+        "last_active_tick": 199,
+        "saturation_events": 194,
+        "events_per_sec": 4837571
+      }
+    ],
+    "synapses": 12000,
+    "seconds": 0.4
+  },
+  "associative": {
+    "pairings": 250,
+    "before": {
+      "spikes": {
+        "B": 0.0,
+        "C": 0.0,
+        "D": 1.0,
+        "rest_per20": 1.7
+      },
+      "synapses_from_A": {
+        "B": 7,
+        "C": 9,
+        "D": 11
+      }
+    },
+    "after": {
+      "spikes": {
+        "B": 100.0,
+        "C": 64.0,
+        "D": 32.0,
+        "rest_per20": 38.8
+      },
+      "synapses_from_A": {
+        "B": 205,
+        "C": 109,
+        "D": 64
+      }
+    },
+    "specificity_B_vs_D": 0.515,
+    "theta_mean": {
+      "B": 5.0,
+      "C": 3.86,
+      "D": 1.8
+    },
+    "formed": 8288,
+    "pruned": 68,
+    "seconds": 4.1
+  },
+  "pattern": {
+    "task": "circle",
+    "linear_on_raw_inputs": 0.5466666666666666,
+    "plastic": {
+      "eval_acc": 0.7133333333333334,
+      "selectivity": 0.060915547037697415,
+      "synapses": 5373,
+      "formed": 4719,
+      "pruned": 3346
+    },
+    "static": {
+      "eval_acc": 0.6733333333333333,
+      "selectivity": 0.06083549729157183,
+      "synapses": 4000,
+      "formed": 0,
+      "pruned": 0
+    },
+    "seconds": 18.9
+  },
+  "sequence": {
+    "persistent": {
+      "r2_by_lag": [
+        0.66,
+        0.425,
+        0.105,
+        0.013,
+        0.008,
+        0.0,
+        0.0
+      ],
+      "memory_capacity": 0.55
+    },
+    "reset_each_input": {
+      "r2_by_lag": [
+        0.96,
+        0.004,
+        0.0,
+        0.0,
+        0.0,
+        0.003,
+        0.0
+      ],
+      "memory_capacity": 0.007
+    },
+    "seconds": 2.9
+  },
+  "adaptation": {
+    "switch_step": 50,
+    "acc_before_switch": 0.8375,
+    "acc_right_after": 0.59375,
+    "acc_end": 0.8625,
+    "structural_changes_first_half": [
+      2929,
+      2091
+    ],
+    "structural_changes_total": [
+      5995,
+      4336
+    ],
+    "seconds": 10.8
+  },
+  "reorganization": {
+    "correlated": {
+      "history": [
+        {
+          "t": 4000,
+          "within_over_between": 4.21,
+          "within": 158,
+          "between": 36
+        },
+        {
+          "t": 8000,
+          "within_over_between": 4.23,
+          "within": 163,
+          "between": 37
+        },
+        {
+          "t": 12000,
+          "within_over_between": 4.09,
+          "within": 190,
+          "between": 45
+        },
+        {
+          "t": 16000,
+          "within_over_between": 2.86,
+          "within": 144,
+          "between": 49
+        },
+        {
+          "t": 20000,
+          "within_over_between": 3.41,
+          "within": 172,
+          "between": 49
+        }
+      ],
+      "modularity": 0.364,
+      "communities": 61,
+      "formed": 2717,
+      "pruned": 1873
+    },
+    "independent": {
+      "history": [
+        {
+          "t": 4000,
+          "within_over_between": 0.87,
+          "within": 102,
+          "between": 118
+        },
+        {
+          "t": 8000,
+          "within_over_between": 1.04,
+          "within": 120,
+          "between": 115
+        },
+        {
+          "t": 12000,
+          "within_over_between": 1.21,
+          "within": 127,
+          "between": 105
+        },
+        {
+          "t": 16000,
+          "within_over_between": 1.12,
+          "within": 144,
+          "between": 128
+        },
+        {
+          "t": 20000,
+          "within_over_between": 1.26,
+          "within": 144,
+          "between": 114
+        }
+      ],
+      "modularity": -0.0,
+      "communities": 1,
+      "formed": 2777,
+      "pruned": 1981
+    },
+    "seconds": 3.8
+  }
+}

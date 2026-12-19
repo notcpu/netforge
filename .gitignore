@@ -19,6 +19,7 @@ shots/*
 !shots/4_train.png
 !shots/5_memory.png
 !shots/6_browser.png
+!shots/7_dsna.png
 !shots/.gitkeep
 
 # downloaded corpora
@@ -31,3 +32,6 @@ shots/*
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# DSNA experiment results are documentation
+!docs/results/*.json
