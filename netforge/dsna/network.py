@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .config import backfill_dsna_cfg
-from .learning import STDP, Homeostasis, OjaHebbian, SynapticDecay
+from .learning import STDP, Homeostasis, OjaHebbian, SynapticDecay, SynapticScaling
 from .neurons import NeuronState, build_neuron_model
 from .scheduler import TimingWheel
 from .structural import StructuralPlasticity
@@ -81,6 +81,7 @@ class Network:
         self.hebb = OjaHebbian(lc["hebbian"])
         self.decay = SynapticDecay(lc["decay"])
         self.homeo = Homeostasis(lc["homeostasis"])
+        self.scaling = SynapticScaling(lc["scaling"], c)
         st = c["structural"]
         self.structural = StructuralPlasticity(
             st, tau_plus=lc["stdp"]["tau_plus"], delay_min=ic["delay_min"],
@@ -274,6 +275,8 @@ class Network:
             self.decay.step(self)
         if self.hebb.enabled and t % self.hebb.interval == 0:
             self.hebb.step(self)
+        if self.scaling.enabled and t % self.scaling.interval == 0:
+            self.scaling.step(self)
         if self.structural.enabled and t % self.structural.interval == 0:
             self.structural.step(self)
 

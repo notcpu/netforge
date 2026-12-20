@@ -234,11 +234,15 @@ python netforge.py dsna exp all [--quick] [--seed N] [--out r.json]          # P
 python netforge.py dsna bench --sizes 1000,5000,20000                       # Phase-12 benchmarks
 python netforge.py dsna viz                                                 # live viewer
 python netforge.py dsna viz --snapshots <checkpoint>_snapshots/             # browse a run
-python -m unittest discover -s tests -p "test_dsna_*.py"                    # 59 tests
+python netforge.py dsna test --csv data/add_three.csv                      # score a checkpoint
+python brain.py netforge_run.pt                                             # 3D brain viewer
+python -m unittest discover -s tests -p "test_dsna_*.py"
 ```
 
-In the GUI, choose family `dsna` on the Model tab. It shows the main settings
-and an "open network view" button. Everything else is in `run["dsna"]` (see
+In the GUI, choose family `dsna` on the Model tab. It shows the main settings,
+a "live view while training" tick (opens the 3D brain viewer, see
+[BRAIN_VIEWER.md](BRAIN_VIEWER.md)), and a box for testing the trained
+checkpoint. Everything else is in `run["dsna"]` (see
 `dsna/config.py`, every key commented). The Data tab's synthetic and CSV tasks
 work as they are. Text tasks are rejected for dsna.
 
@@ -317,3 +321,32 @@ build from 39 s to 5.4 s. Nothing else has been optimised.
   networks it often finds one community.
 * No neurogenesis: the neuron count is fixed per network (set from config,
   never hard-coded).
+
+## GPU backend, synaptic scaling and ridge readout (2026-12-20)
+
+**Backend** (`dsna.backend`: auto | torch | event, `dsna.device`): `netforge/dsna/gpu.py`
+runs a whole batch of samples in parallel as (B, N) tensors on torch. With learning off
+it produces exactly the same spikes as the event engine (tested on CPU and CUDA). Learning
+differs in bookkeeping only: weight changes are summed over the batch and applied once per
+presentation, every sample starts from a reset state, and structural plasticity runs on the
+CPU Network (kept in sync after every batch) using sample 0's spike history. Measured on an
+RTX 5050 laptop GPU: 10,000 neurons, batch 32, about 6 steps/s (the event engine: about 0.3).
+
+**Why the loss sat near 1** (= always predicting the mean of the standardised target):
+1. Small CSVs (< 200 rows) got no held-out split, so generalisation was never measured.
+   The DSNA trainer now holds out `io.holdout` (15%) of rows when there is no split.
+2. Synaptic decay applied to inhibitory synapses that STDP never strengthens, so
+   inhibition faded (0.25 -> 0.05) and the network burst at the spike cap for every input.
+   Decay now applies only to plastic synapses.
+3. STDP inflated excitatory weights (0.25 -> 0.79). New `learning.scaling`: multiplicative
+   synaptic scaling caps each neuron's summed excitatory input (default: the starting
+   average + 20%).
+4. A noisy SGD readout chased a changing network. New `io.readout_solver = ridge`: an exact
+   least-squares readout, refit every `io.ridge_every` steps on frozen-network features,
+   with lambda chosen on an internal split of the training rows.
+
+add_three.csv, 1,000 neurons, population encoder, 15 held-out rows (single seed):
+old setup, held-out MSE about 0.24 (and mostly bursts); new setup, held-out MSE 0.08-0.16
+(varies with the stochastic input spikes), mean absolute error about 6 on held-out rows
+vs 5.4 on training rows. The 94-96 -> 0 rows are still predicted around 60-70: a linear
+readout cannot produce that jump from these features.

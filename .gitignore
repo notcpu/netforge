@@ -35,3 +35,9 @@ desktop.ini
 
 # DSNA experiment results are documentation
 !docs/results/*.json
+
+# DSNA run outputs
+*.dsna.jsonl
+*_live.npz
+*.tmp.npz
+*_snapshots/

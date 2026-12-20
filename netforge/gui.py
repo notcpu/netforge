@@ -236,6 +236,154 @@ def make_scrollable(tab, style, max_width=FORM_MAX_WIDTH):
     return inner
 
 
+DSNA_TIPS = {
+    "n_neurons":
+        "How many neurons the network has. None of them are assigned a role "
+        "(input / hidden / output): they are all identical units that can "
+        "connect to any other.\n\nMore neurons = more capacity, but slower "
+        "(roughly 500 ticks/s at 1,000 neurons, 65 at 20,000).",
+    "inhibitory":
+        "Fraction of neurons that are inhibitory: their spikes push targets "
+        "AWAY from firing instead of toward it.\n\nThey act as brakes. "
+        "Without them, recurrent networks tend to explode into everyone "
+        "firing at once. 0.2 (20%) is the usual biological ratio.",
+    "out_degree":
+        "How many outgoing connections each neuron starts with.\n\n"
+        "Too low: signals die out before reaching anyone. Too high: activity "
+        "spreads everywhere and the network saturates. 10 is a good start. "
+        "The count changes during training if structural plasticity is on.",
+    "locality":
+        "How strongly the starting wiring prefers nearby neurons. Neurons "
+        "have a position on a 2-D map (just for distance, not layers).\n\n"
+        "Connection chance falls off as exp(-distance / locality). "
+        "0 = connect anywhere at random; 0.1 = mostly neighbours; "
+        "1.0 = almost no preference.",
+    "max_out":
+        "Hard limit on how many outgoing connections one neuron may ever "
+        "have, including ones it grows during training.\n\nStops any "
+        "single neuron from wiring itself to the whole network.",
+    "max_in":
+        "Hard limit on how many incoming connections one neuron may ever "
+        "have.\n\nStops any neuron becoming a hub that everyone talks to.",
+    "stdp":
+        "Spike-Timing-Dependent Plasticity: the main way connections learn."
+        "\n\nIf neuron A's signal arrives just BEFORE neuron B fires, A "
+        "probably helped cause it, so A->B gets stronger. If it arrives just "
+        "AFTER, A->B gets weaker. Within ~20 ticks the effect is strongest. "
+        "\n\nOff = connection strengths never change from learning.",
+    "stdp_mode":
+        "direct: STDP changes the weights immediately (unsupervised: the "
+        "network learns whatever patterns it sees).\n\nreward: STDP only "
+        "marks connections as 'eligible'. After each sample, a reward "
+        "(+1 correct / -1 wrong) decides whether those marked changes are "
+        "applied or reversed. That lets the task teach the network itself, "
+        "without backpropagation.",
+    "structural":
+        "Lets the network rewire itself, not just reweight.\n\n"
+        "Grow: if neuron A keeps firing just before B, a new A->B connection "
+        "can form (costs A some of its 'resource', and is capped).\n"
+        "Prune: connections that stay very weak for long enough are deleted."
+        "\n\nOff = the wiring is frozen at its starting layout.",
+    "homeostasis":
+        "Keeps every neuron's activity near a target rate. A neuron that "
+        "fires too much slowly raises its own firing threshold; a silent one "
+        "lowers it.\n\nThe main long-term guard against runaway activity "
+        "and dead neurons.",
+    "encoder":
+        "How a data row (numbers) becomes neural activity.\n\n"
+        "rate: each feature drives a few neurons that spike more often for "
+        "larger values.\n"
+        "population: each feature is split into several neurons tuned to "
+        "different value ranges (finer, often better for curved boundaries).\n"
+        "current: steady input current proportional to the value (no "
+        "randomness).",
+    "ticks":
+        "How long each sample is shown to the network, in simulation steps "
+        "(1 tick = about 1 ms of simulated time).\n\nLonger = more time to "
+        "react and more stable readings, but proportionally slower training.",
+    "backend":
+        "Where the network runs.\n\n"
+        "torch: all samples of a batch run in parallel on the GPU (or CPU "
+        "cores without a GPU). Much faster; gives the same spikes as the "
+        "event engine.\n"
+        "event: the original one-sample-at-a-time CPU engine.\n"
+        "auto: torch if a CUDA GPU is available, else event.",
+    "solver":
+        "How the output layer is trained.\n\n"
+        "ridge: every few steps, solves for the best output weights exactly "
+        "(least squares, regularisation picked on held-out training rows). "
+        "Stable, and it generalises much better.\n"
+        "sgd: small gradient steps every batch (the old behaviour).",
+    "live_view":
+        "Tick this, then press Train: the 3D brain viewer opens in your "
+        "browser and follows the network AS IT TRAINS (activity, connections "
+        "forming and being pruned), updated about twice a second.\n\nIt runs "
+        "in its own process, so it never slows training down. Any time "
+        "later: double-click 'Brain Viewer.bat' (or run python brain.py) and "
+        "pick <checkpoint>_live.npz, or the checkpoint itself to send it inputs.",
+    "test":
+        "Ask the trained network (the checkpoint set on the Train tab) for "
+        "an answer. Type the input in the same units as your CSV, e.g. 50. "
+        "Several features: separate with commas.\n\nSpiking input is a "
+        "little random, so each answer is the average of 3 presentations "
+        "and the spread is shown. Testing never changes the network.",
+    "test_csv":
+        "Run every row of the Data tab's CSV through the trained network and "
+        "show a table of target vs prediction, plus the average error and "
+        "how many come out exactly right after rounding.\n\nTip: to check "
+        "it learned the rule rather than memorising, train on one CSV and "
+        "test on rows it never saw.",
+    "snapshot":
+        "Every N training steps, save a picture of the network (neurons, "
+        "connections, activity) that the brain viewer can open.\n\n"
+        "0 = don't save any. Saved under <checkpoint>_snapshots/.",
+}
+
+
+class HoverTip:
+    """A note that appears after hovering ~0.4 s over any widget."""
+
+    def __init__(self, widget, text, delay=400):
+        self.widget, self.text, self.delay = widget, text, delay
+        self.win = self.job = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _schedule(self, _e=None):
+        self._hide()
+        self.job = self.widget.after(self.delay, self._show)
+
+    def _show(self):
+        self.job = None
+        try:
+            x = self.widget.winfo_rootx() + 12
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+            self.win = tw = tk.Toplevel(self.widget)
+            tw.wm_overrideredirect(True)
+            tw.attributes("-topmost", True)
+            tk.Label(tw, text=self.text, justify="left", bg="#23262e", fg=TEXT,
+                     relief="solid", bd=1, wraplength=420, padx=8, pady=6,
+                     font=ui(9)).pack()
+            tw.update_idletasks()
+            sw = tw.winfo_screenwidth()
+            x = min(x, sw - tw.winfo_width() - 8)
+            tw.wm_geometry(f"+{x}+{y}")
+        except tk.TclError:
+            self.win = None
+
+    def _hide(self, _e=None):
+        if self.job:
+            self.widget.after_cancel(self.job)
+            self.job = None
+        if self.win is not None:
+            try:
+                self.win.destroy()
+            except tk.TclError:
+                pass
+            self.win = None
+
+
 class Launcher:
     def __init__(self, root, run_cfg=None):
         global _BUMP
@@ -484,8 +632,9 @@ class Launcher:
 
     def _field(self, parent, row, col, label, key, width=18, values=None,
                vartype=str, hint=None, colspan=1, style="Card.TLabel",
-               button=None, editable=False):
-        """One labelled input bound to a dotted config key.
+               button=None, editable=False, tip=None):
+        """One labelled input bound to a dotted config key. `tip` adds a
+        hover note to both the label and the input.
 
         A key can appear in more than one place (dropout, activation and the
         byte cap each live in two frames). Every widget for a key shares ONE
@@ -514,23 +663,26 @@ class Launcher:
             var.trace_add("write", self._on_var_write)
             self.widgets[key] = var
 
-        ttk.Label(parent, text=label, style=style).grid(
-            row=row, column=col, sticky="w", padx=(10, 6), pady=3)
+        lbl = ttk.Label(parent, text=label, style=style)
+        lbl.grid(row=row, column=col, sticky="w", padx=(10, 6), pady=3)
 
         if kind is bool and values is None:
-            ttk.Checkbutton(parent, variable=var).grid(
-                row=row, column=col + 1, sticky="w", padx=(0, 10), pady=3)
+            inp = ttk.Checkbutton(parent, variable=var)
+            inp.grid(row=row, column=col + 1, sticky="w", padx=(0, 10), pady=3)
         elif values is not None:
-            cb = ttk.Combobox(parent, textvariable=var, width=width,
-                              state="normal" if editable else "readonly",
-                              values=list(values))
+            inp = cb = ttk.Combobox(parent, textvariable=var, width=width,
+                                    state="normal" if editable else "readonly",
+                                    values=list(values))
             cb.grid(row=row, column=col + 1, sticky="ew", padx=(0, 10),
                     pady=3, columnspan=colspan)
             self.combos[key] = cb
         else:
-            ttk.Entry(parent, textvariable=var, width=width).grid(
-                row=row, column=col + 1, sticky="ew", padx=(0, 10), pady=3,
-                columnspan=colspan)
+            inp = ttk.Entry(parent, textvariable=var, width=width)
+            inp.grid(row=row, column=col + 1, sticky="ew", padx=(0, 10), pady=3,
+                     columnspan=colspan)
+        if tip:
+            HoverTip(lbl, tip)
+            HoverTip(inp, tip)
         if button:
             ttk.Button(parent, text=button[0], command=button[1],
                        style="Small.TButton").grid(
@@ -686,26 +838,56 @@ class Launcher:
                              sticky="nsew", padx=10, pady=4)
         restore = self._subframe(self.dsna_frame)
         f = self.dsna_frame
-        self._pair(f, ("n_neurons", "dsna.n_neurons"),
-                   ("inhibitory frac", "dsna.inhibitory_fraction"))
-        self._pair(f, ("init out-degree", "dsna.init.out_degree"),
+        T = DSNA_TIPS
+        self._pair(f, ("n_neurons", "dsna.n_neurons", dict(tip=T["n_neurons"])),
+                   ("inhibitory frac", "dsna.inhibitory_fraction",
+                    dict(tip=T["inhibitory"])))
+        self._pair(f, ("init out-degree", "dsna.init.out_degree",
+                       dict(tip=T["out_degree"])),
                    ("locality", "dsna.init.locality",
-                    dict(hint="exp(-d/locality) wiring bias; 0 = uniform")))
-        self._pair(f, ("max out / neuron", "dsna.synapse.max_out"),
-                   ("max in / neuron", "dsna.synapse.max_in"))
-        self._pair(f, ("STDP", "dsna.learning.stdp.enabled"),
+                    dict(hint="0 = wire anywhere · small = wire to neighbours",
+                         tip=T["locality"])))
+        self._pair(f, ("max out / neuron", "dsna.synapse.max_out", dict(tip=T["max_out"])),
+                   ("max in / neuron", "dsna.synapse.max_in", dict(tip=T["max_in"])))
+        self._pair(f, ("STDP", "dsna.learning.stdp.enabled", dict(tip=T["stdp"])),
                    ("STDP mode", "dsna.learning.stdp.mode",
-                    dict(values=("direct", "reward"))))
-        self._pair(f, ("structural plasticity", "dsna.structural.enabled"),
-                   ("homeostasis", "dsna.learning.homeostasis.enabled"))
+                    dict(values=("direct", "reward"), tip=T["stdp_mode"])))
+        self._pair(f, ("structural plasticity", "dsna.structural.enabled",
+                       dict(tip=T["structural"])),
+                   ("homeostasis", "dsna.learning.homeostasis.enabled",
+                    dict(tip=T["homeostasis"])))
+        self._pair(f, ("backend", "dsna.backend",
+                       dict(values=("auto", "torch", "event"), tip=T["backend"])),
+                   ("readout", "dsna.io.readout_solver",
+                    dict(values=("ridge", "sgd"), tip=T["solver"])))
         self._pair(f, ("encoder", "dsna.io.encoder",
-                       dict(values=("rate", "population", "current"))),
-                   ("ticks / sample", "dsna.io.present_ticks"))
+                       dict(values=("rate", "population", "current"), tip=T["encoder"])),
+                   ("ticks / sample", "dsna.io.present_ticks", dict(tip=T["ticks"])))
         self._pair(f, ("snapshot every", "dsna.log.snapshot_every",
-                       dict(hint="steps; 0 = off (for the viewer)")))
-        ttk.Button(f, text="open network view", command=self.on_dsna_view).grid(
-            row=self._prow, column=0, columnspan=2, sticky="w", padx=16, pady=(2, 8))
+                       dict(hint="steps; 0 = off (for the viewer)", tip=T["snapshot"])),
+                   ("live view while training", "dsna.log.live_view",
+                    dict(tip=T["live_view"])))
+
+        # test a trained checkpoint
+        tr = tk.Frame(f, bg=BG)
+        tr.grid(row=self._prow, column=0, columnspan=2, sticky="ew", padx=16, pady=(0, 10))
+        lbl = ttk.Label(tr, text="test input", style="Card.TLabel")
+        lbl.pack(side="left")
+        self.dsna_test_var = tk.StringVar(value="50")
+        ent = ttk.Entry(tr, textvariable=self.dsna_test_var, width=14)
+        ent.pack(side="left", padx=6)
+        ent.bind("<Return>", lambda e: self.on_dsna_predict())
+        b1 = ttk.Button(tr, text="predict", command=self.on_dsna_predict)
+        b1.pack(side="left", padx=2)
+        b2 = ttk.Button(tr, text="test whole CSV", command=self.on_dsna_test_csv)
+        b2.pack(side="left", padx=2)
+        self.dsna_test_lbl = tk.Label(tr, text="", bg=BG, fg=ACCENT2, font=mono(9), anchor="w")
+        self.dsna_test_lbl.pack(side="left", padx=10, fill="x", expand=True)
+        for w in (lbl, ent, b1):
+            HoverTip(w, T["test"])
+        HoverTip(b2, T["test_csv"])
         self._prow += 1
+        self._dsna_viewer = None
         restore()
         self._prow += 1
 
@@ -730,30 +912,135 @@ class Launcher:
             else:
                 fr.grid_remove()
 
-    def on_dsna_view(self):
-        """Open the DSNA viewer as its own process with the current settings.
-        Separate process: the viewer runs its own simulation and must never
-        block or share state with the trainer."""
+    def _open_live_viewer(self, run):
+        """3D brain viewer (brain.py) following <checkpoint>_live.npz in the
+        browser. A viewer still open on the same file just keeps following it
+        (it reloads when the new run writes the file); one on another file is
+        replaced."""
         import subprocess
-        import tempfile
+        path = os.path.abspath(os.path.splitext(run["runtime"]["checkpoint"])[0] + "_live.npz")
+        old = self._dsna_viewer
+        if old is not None and old.poll() is None:
+            if getattr(self, "_dsna_viewer_path", None) == path:
+                return
+            old.terminate()
+        entry = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             "brain.py")
         try:
-            self._collect()
-            run = cfg_mod._backfill(self.run)
-            fd, path = tempfile.mkstemp(suffix=".dsna.run.json")
-            os.close(fd)
-            cfg_mod.save_run_cfg(run, path)
-            entry = os.path.join(os.path.dirname(os.path.dirname(
-                os.path.abspath(__file__))), "netforge.py")
-            cmd = [sys.executable, entry, "dsna", "viz", "--config", path]
-            ck = os.path.splitext(run["runtime"].get("checkpoint", ""))[0] + "_snapshots"
-            if os.path.isdir(ck) and messagebox.askyesno(
-                    "Network view", f"Browse the training snapshots in\n{ck}?\n\n"
-                                    "No = open a live demo network instead."):
-                cmd = [sys.executable, entry, "dsna", "viz", "--snapshots", ck]
-            subprocess.Popen(cmd)
-            self.status("network view opened")
-        except Exception:
-            self._oops("dsna view")
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._dsna_viewer = subprocess.Popen([sys.executable, entry, path],
+                                                 creationflags=flags)
+            self._dsna_viewer_path = path
+        except OSError:
+            self._oops("live viewer")
+
+    def _dsna_run_async(self, work, done):
+        """Run `work()` off the UI thread; deliver its result to `done` on it."""
+        box = {}
+
+        def worker():
+            try:
+                box["ok"] = work()
+            except Exception as exc:             # shown, never raised into Tk
+                box["err"] = f"{type(exc).__name__}: {exc}"
+        threading.Thread(target=worker, daemon=True, name="dsna-test").start()
+
+        def poll():
+            if "ok" in box or "err" in box:
+                done(box.get("ok"), box.get("err"))
+            else:
+                self.root.after(150, poll)
+        self.root.after(150, poll)
+
+    def _dsna_ckpt(self):
+        """Main thread only: reads the widgets."""
+        self._collect()
+        return cfg_mod._backfill(self.run)["runtime"]["checkpoint"]
+
+    def _dsna_predictor(self, ck):
+        """Worker-thread safe: touches no Tk state."""
+        from .dsna.predict import Predictor
+        key = (os.path.abspath(ck), os.path.getmtime(ck) if os.path.exists(ck) else 0)
+        if getattr(self, "_dsna_pred_key", None) != key:
+            if not os.path.exists(ck):
+                raise FileNotFoundError(f"no checkpoint at {ck} - train first")
+            self._dsna_pred = Predictor(ck, repeats=3)
+            self._dsna_pred_key = key
+        return self._dsna_pred
+
+    def on_dsna_predict(self):
+        raw = self.dsna_test_var.get().strip()
+        try:
+            x = [float(v) for v in raw.replace(";", ",").split(",") if v.strip()]
+        except ValueError:
+            self.dsna_test_lbl.configure(text=f"not a number: {raw!r}")
+            return
+        self.dsna_test_lbl.configure(text="thinking...")
+        ck = self._dsna_ckpt()
+
+        def work():
+            pr = self._dsna_predictor(ck)
+            return pr.kind, pr.predict(x)
+
+        def done(res, err):
+            if err:
+                self.dsna_test_lbl.configure(text=err[:120])
+                return
+            kind, (p, spread) = res
+            if kind == "classification":
+                txt = f"{raw} -> class {p}   ({spread:.0%} of 3 votes)"
+            else:
+                txt = f"{raw} -> {p:.2f}   (rounded {round(p)}, spread ±{spread:.2f})"
+            self.dsna_test_lbl.configure(text=txt)
+        self._dsna_run_async(work, done)
+
+    def on_dsna_test_csv(self):
+        self._collect()
+        run = cfg_mod._backfill(self.run)
+        path = run["data"].get("csv_path", "")
+        if not path or not os.path.exists(path):
+            self.dsna_test_lbl.configure(text="set a CSV on the Data tab first")
+            return
+        prog = {"i": 0, "n": 0}
+        self.dsna_test_lbl.configure(text="testing...")
+        ck = run["runtime"]["checkpoint"]
+
+        def work():
+            pr = self._dsna_predictor(ck)
+            rows, summary = pr.score_csv(path, run["data"].get("csv_target", ""),
+                                         progress=lambda i, n: prog.update(i=i, n=n))
+            return pr.kind, rows, summary
+
+        def show_progress():
+            if self.dsna_test_lbl.cget("text").startswith("testing"):
+                if prog["n"]:
+                    self.dsna_test_lbl.configure(text=f"testing... {prog['i']}/{prog['n']}")
+                self.root.after(300, show_progress)
+        show_progress()
+
+        def done(res, err):
+            if err:
+                self.dsna_test_lbl.configure(text=err[:120])
+                return
+            from .dsna.predict import format_rows
+            kind, rows, summary = res
+            line = "  ".join(f"{k} {v:.3f}" if isinstance(v, float) else f"{k} {v}"
+                             for k, v in summary.items())
+            self.dsna_test_lbl.configure(text=line)
+            win = tk.Toplevel(self.root)
+            win.title(f"DSNA test - {os.path.basename(path)}")
+            win.configure(bg=BG)
+            win.geometry("640x700")
+            tk.Label(win, text=line, bg=BG, fg=ACCENT2, font=mono(9),
+                     anchor="w", justify="left", wraplength=600).pack(fill="x", padx=8, pady=6)
+            txt = tk.Text(win, bg=PANEL, fg=TEXT, font=mono(9), relief="flat")
+            sb = ttk.Scrollbar(win, command=txt.yview)
+            txt.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            txt.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+            txt.insert("1.0", format_rows(rows, kind))
+            txt.configure(state="disabled")
+        self._dsna_run_async(work, done)
 
     # -- Data tab -----------------------------------------------------------
 
@@ -1867,6 +2154,8 @@ class Launcher:
         from .training import start_thread
         self.train_thread = start_thread(run, self.exc_q)
         self.status("training started")
+        if run["model"]["family"] == "dsna" and run["dsna"]["log"].get("live_view"):
+            self._open_live_viewer(run)
         self.nb_select("Monitor")
 
     def nb_select(self, name):

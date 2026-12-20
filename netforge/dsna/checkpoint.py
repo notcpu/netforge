@@ -73,4 +73,5 @@ def load_dsna(path, n_features=None):
         drng = np.random.default_rng()
         drng.bit_generator.state = ck["data_rng"]
     return {"net": net, "encoder": enc, "readout": rd, "step": int(ck.get("step", 0)),
-            "data_rng": drng, "run_cfg": run, "path": ck.get("_path", path)}
+            "data_rng": drng, "run_cfg": run, "path": ck.get("_path", path),
+            "extra": ck.get("extra") or {}}

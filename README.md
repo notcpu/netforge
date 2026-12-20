@@ -65,7 +65,8 @@ gradient-trained part, and gradients never reach the recurrent network.
 ```bash
 python netforge.py train --set model.family=dsna --set data.synth=circle
 python netforge.py dsna exp all          # six experiments, each with a control
-python netforge.py dsna viz              # live viewer: spikes, signals, new/pruned synapses
+python netforge.py dsna viz              # 2D viewer: spikes, signals, new/pruned synapses
+python brain.py [checkpoint.pt]          # 3D brain viewer: send inputs, watch them flow (or "Brain Viewer.bat")
 python netforge.py dsna bench
 python -m unittest discover -s tests -p "test_dsna_*.py"
 ```
@@ -292,6 +293,7 @@ netforge/
   device_utils.py      device / AMP / pinning
    logging_utils.py     thread-safe log + shutdown flag
   dsna/                spiking self-organizing family (see docs/DSNA.md)
+  brain/               3D brain viewer: local server + three.js page
     network.py         the engine: Network.step()
     neurons.py         LIF, struct-of-arrays state, pluggable models
     synapses.py        sparse directed store, CSR cache, O(1) add/remove
@@ -306,6 +308,7 @@ netforge/
     bench.py           throughput / latency / memory
     viz.py             tkinter viewer + snapshot browser
 docs/DSNA.md           design, math, results
+docs/BRAIN_VIEWER.md   3D brain viewer
 tests/test_dsna_*.py   59 tests (unittest)
 ```
 Test scripts and tab screenshots were removed during cleanup; `shots/` now

@@ -213,6 +213,7 @@ class Readout:
         self.mu = np.zeros(f)
         self.var = np.ones(f)
         self.seen = 0
+        self.y_mu, self.y_sd = 0.0, 1.0      # regression target scaling
 
     def featurize(self, counts, net, ticks):
         feats = counts[self.idx] / float(max(1, ticks))
@@ -229,14 +230,20 @@ class Readout:
                 d = row - self.mu
                 self.mu += a * d
                 self.var += a * (d * d - self.var)
-        return (F - self.mu) / np.sqrt(self.var + 1e-6)
+        # variance floor + clip: a neuron that was silent for a while has
+        # ~0 variance, and its first spike would otherwise become a huge
+        # standardised value
+        return np.clip((F - self.mu) / np.sqrt(np.maximum(self.var, 1e-4)), -6.0, 6.0)
 
     def predict_raw(self, F):
         return self._norm(np.atleast_2d(F), False) @ self.W + self.b
 
     def predict(self, F):
+        """Class ids, or regression values in the target's real units."""
         z = self.predict_raw(F)
-        return z.argmax(1) if self.kind == "classification" else z
+        if self.kind == "classification":
+            return z.argmax(1)
+        return z * getattr(self, "y_sd", 1.0) + getattr(self, "y_mu", 0.0)
 
     def loss_and_grad(self, F, y):
         Z = F @ self.W + self.b
@@ -257,12 +264,75 @@ class Readout:
         return loss, G
 
     def update(self, F, y):
-        """One SGD step on a batch. Returns the pre-update loss."""
+        """One SGD step on a batch. Returns the pre-update loss.
+
+        Regression uses a normalised step (NLMS): the step is divided by the
+        batch's mean squared feature norm, so `lr` is the fraction of the
+        batch error corrected per step (stable for 0 < lr < 1) whatever the
+        number of neurons. A plain step diverges for MSE: thousands of
+        correlated features make the effective step hundreds of times `lr`.
+        Classification keeps the plain step; softmax gradients are bounded.
+        """
         F = self._norm(np.atleast_2d(F), True)
         loss, G = self.loss_and_grad(F, y)
-        self.W -= self.lr * (F.T @ G + self.l2 * self.W)
-        self.b -= self.lr * G.sum(0)
+        step = self.lr
+        if self.kind != "classification":
+            # dW = lr * F^T E / (B * mean||f||^2): the largest eigenvalue of
+            # F^T F / (B * mean||f||^2) is <= 1, so 0 < lr < 1 is stable
+            step = 0.5 * self.lr / (float((F * F).sum()) / F.shape[0] + 1.0)
+        self.W -= step * (F.T @ G + self.l2 * self.W)
+        self.b -= step * G.sum(0)
         return loss
+
+    def fit_ridge(self, F, y, rng=None, val_frac=0.2):
+        """Exact ridge-regression readout on features F (rows, f).
+
+        Features are standardised with F's own moments. lambda is picked from
+        a relative grid on a held-out fifth of F's rows, then the readout is
+        refit on all rows. Uses the dual form (rows x rows kernel), so 20,000
+        features cost nothing extra. Classification fits one-hot targets and
+        predicts with argmax. Returns (lambda, validation loss).
+        """
+        F = np.asarray(F, np.float64)
+        rows = F.shape[0]
+        if rows < 2:
+            return None, float("nan")
+        self.mu = F.mean(0)
+        self.var = F.var(0)
+        self.seen = max(self.seen, 1000)
+        Z = self._norm(F, False).astype(np.float32)
+        if self.kind == "classification":
+            Y = np.eye(self.n_out)[np.asarray(y, np.int64).ravel()]
+        else:
+            Y = np.asarray(y, np.float64).reshape(rows, -1)
+        K = (Z @ Z.T).astype(np.float64)
+        scale = max(np.trace(K) / rows, 1e-9)
+        grid = scale * np.array([1e-4, 1e-3, 1e-2, 3e-2, 0.1, 0.3, 1.0, 3.0, 10.0])
+        rng = rng if rng is not None else np.random.default_rng(0)
+        best_lam, best = grid[len(grid) // 2], float("nan")
+        n_val = int(round(rows * val_frac))
+        if n_val >= 2 and rows - n_val >= 2:
+            perm = rng.permutation(rows)
+            va, tr = perm[:n_val], perm[n_val:]
+            Ktr, Kva = K[np.ix_(tr, tr)], K[np.ix_(va, tr)]
+            ym = Y[tr].mean(0)
+            ev, Q = np.linalg.eigh(Ktr)
+            QtY = Q.T @ (Y[tr] - ym)
+            best = float("inf")
+            for lam in grid:
+                A = Q @ (QtY / (np.maximum(ev, 0) + lam)[:, None])
+                P = Kva @ A + ym
+                if self.kind == "classification":
+                    loss = float((P.argmax(1) != Y[va].argmax(1)).mean())
+                else:
+                    loss = float(((P - Y[va]) ** 2).mean())
+                if loss < best - 1e-12:
+                    best, best_lam = loss, lam
+        ym = Y.mean(0)
+        A = np.linalg.solve(K + best_lam * np.eye(rows), Y - ym)
+        self.W = (Z.T.astype(np.float64) @ A)
+        self.b = ym.copy()
+        return float(best_lam / scale), best
 
     def evaluate(self, F, y):
         F = self._norm(np.atleast_2d(F), False)
@@ -278,7 +348,8 @@ class Readout:
 
     def state_dict(self):
         return {k: getattr(self, k) for k in ("idx", "kind", "features", "n_out", "lr",
-                                              "l2", "W", "b", "mu", "var", "seen")}
+                                              "l2", "W", "b", "mu", "var", "seen")
+                } | {"y_mu": getattr(self, "y_mu", 0.0), "y_sd": getattr(self, "y_sd", 1.0)}
 
     @classmethod
     def from_state_dict(cls, d):

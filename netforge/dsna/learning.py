@@ -125,7 +125,12 @@ class OjaHebbian:
 
 
 class SynapticDecay:
-    """w <- w_rest + (w - w_rest) * (1 - rate)^interval."""
+    """w <- w_rest + (w - w_rest) * (1 - rate)^interval.
+
+    Only for synapses STDP can also strengthen. Decay is the counterweight to
+    potentiation, and applying it to non-plastic (inhibitory) synapses only
+    erodes them: inhibition faded to ~0, they were pruned, and the network
+    went into runaway bursts."""
 
     def __init__(self, cfg):
         self.enabled = bool(cfg.get("enabled", True))
@@ -136,6 +141,8 @@ class SynapticDecay:
     def step(self, net):
         syn = net.syn
         ids = syn.alive_ids()
+        if not net.stdp.inhibitory_plastic:
+            ids = ids[~net.neurons.inhibitory[syn.pre[ids]]]
         if ids.size == 0 or self.rate <= 0:
             return
         f = (1.0 - self.rate) ** self.interval
@@ -172,3 +179,60 @@ class Homeostasis:
             return
         ns.theta += self.eta * (ns.rate - self.target) / self.target
         np.clip(ns.theta, self.theta_min, self.theta_max, out=ns.theta)
+
+
+class SynapticScaling:
+    """Multiplicative synaptic scaling (homeostatic). Each neuron's summed
+    excitatory input weight S_j is pulled toward a target T:
+
+        w_ij <- w_ij * (1 + eta * (T / S_j - 1))    for excitatory i -> j
+
+    In mode "cap" it only scales down (S_j > T). STDP can still move weight
+    between a neuron's inputs, but it can no longer inflate all of them. That
+    inflation is what drove weights from 0.25 to ~0.8 and made the network
+    burst at the spike cap for every input.
+
+    T = target_in, or when 0: (1 - inhibitory_fraction) * out_degree *
+    w_mean * 1.2, the starting average plus 20% headroom.
+    """
+
+    def __init__(self, cfg, net_cfg):
+        self.enabled = bool(cfg.get("enabled", True))
+        self.eta = float(cfg.get("eta", 0.5))
+        self.interval = max(1, int(cfg.get("interval", 100)))
+        self.cap_only = cfg.get("mode", "cap") == "cap"
+        t = float(cfg.get("target_in", 0.0) or 0.0)
+        if t <= 0:
+            ic = net_cfg["init"]
+            t = ((1.0 - float(net_cfg["inhibitory_fraction"])) * float(ic["out_degree"])
+                 * float(ic["w_mean"]) * 1.2)
+            if t <= 0:             # no initial wiring: no meaningful automatic target
+                self.enabled = False
+        self.target = max(t, 1e-6)
+
+    def _eta(self, ticks):
+        return 1.0 - (1.0 - min(self.eta, 1.0)) ** max(ticks / self.interval, 0.0)
+
+    def step(self, net, ticks=None):
+        syn = net.syn
+        ids = syn.alive_ids()
+        if ids.size == 0:
+            return
+        exc = ids[~net.neurons.inhibitory[syn.pre[ids]]]
+        post = syn.post[exc]
+        S = np.bincount(post, weights=syn.w[exc], minlength=net.n)
+        ratio = self.target / np.maximum(S, 1e-12)
+        if self.cap_only:
+            ratio = np.minimum(ratio, 1.0)
+        f = 1.0 + self._eta(self.interval if ticks is None else ticks) * (ratio - 1.0)
+        syn.w[exc] = np.clip(syn.w[exc] * f[post], syn.w_min, syn.w_max)
+
+    def scale_torch(self, eng, w, ticks):
+        import torch
+        exc = eng.exc_in
+        S = torch.zeros(eng.N, device=w.device, dtype=w.dtype).index_add_(0, eng.post, w * exc)
+        ratio = self.target / S.clamp(min=1e-12)
+        if self.cap_only:
+            ratio = ratio.clamp(max=1.0)
+        f = 1.0 + self._eta(ticks) * (ratio - 1.0)
+        return torch.where(exc > 0, w * f[eng.post], w).clamp(eng.net.syn.w_min, eng.net.syn.w_max)

@@ -1,25 +1,32 @@
 """
 DSNA network viewer (tkinter). Separate from the simulation: it only ever
-reads `Network.snapshot()` dicts, either live from a worker thread or from
-.npz snapshot files written during training.
+reads `Network.snapshot()` dicts. There are three sources:
 
-    python netforge.py dsna viz                       live demo network
-    python netforge.py dsna viz --config run.json     live, your dsna settings
-    python netforge.py dsna viz --snapshots dir/      browse a training run
+    python netforge.py dsna viz                          live demo network
+    python netforge.py dsna viz --watch run_live.npz     follow a training run
+    python netforge.py dsna viz --snapshots dir/         browse saved snapshots
+
+Training writes `<checkpoint>_live.npz` when `dsna.log.live_view` is on (the
+GUI's "live view while training" tick). --watch polls that one file and
+redraws when it changes, so the viewer runs in its own process and training
+never waits on it.
 
 What is drawn:
-  neurons     circle per neuron at its spatial position; fill = community
-              colour, brightness = membrane potential / threshold; a square
-              marks inhibitory neurons
+  neurons     one circle per neuron at its spatial position; fill = community
+              colour, brightness = membrane potential / threshold; squares
+              are inhibitory neurons
   spikes      white ring on neurons that fired in the last few ticks
   synapses    directed arrows; width = weight; blue = excitatory, red =
-              inhibitory; green = formed recently; grey dashed = removed
-              recently
+              inhibitory, green = recently formed; thin grey = recently
+              removed
   signals     yellow dots travelling along synapses (in-flight events)
-  inspect     click a neuron: its state and every incoming/outgoing synapse
+  inspect     click a neuron: its state and its synapses
 
-Snapshots: "save" writes the current view to .npz; the history slider scrubs
-the last 200 live snapshots (or every file in --snapshots mode).
+Rendering: each frame is drawn into one Pillow image and shown as a single
+canvas item. The first version made thousands of canvas items per frame, and
+Tk repainting them was the lag (~150 ms/frame at 1,000 neurons). The viewer
+also redraws only when a new snapshot arrives, and community detection runs
+at most every few seconds.
 """
 
 import colorsys
@@ -33,17 +40,16 @@ from collections import deque
 from tkinter import filedialog, ttk
 
 import numpy as np
+from PIL import Image, ImageDraw, ImageTk
 
 from . import metrics as M
 
 BG, PANEL, TEXT, MUTED = "#0f1115", "#171a21", "#e6e6e6", "#8a8f98"
 EXC, INH, NEW, GONE, SIG = "#4f8cff", "#ff5b5b", "#3ddc84", "#666b73", "#ffd84d"
 RECENT_TICKS = 1000
-
-
-def _hue(label, n_labels):
-    h = (label * 0.61803398875) % 1.0
-    return h
+LEVELS = 8                       # brightness buckets: fewer = fewer recolours
+COMMUNITY_EVERY_S = 4.0
+MAX_SIGNALS = 300
 
 
 def _rgb(h, s, v):
@@ -51,21 +57,33 @@ def _rgb(h, s, v):
     return f"#{int(r * 255):02x}{int(g * 255):02x}{int(b * 255):02x}"
 
 
+_PALETTE = {}
+
+
+def _colour(label, level):
+    key = (label % 24, level)
+    c = _PALETTE.get(key)
+    if c is None:
+        c = _PALETTE[key] = _rgb((key[0] * 0.61803398875) % 1.0, 0.55,
+                                 0.25 + 0.75 * level / (LEVELS - 1))
+    return c
+
+
 def load_snapshot(path):
     with np.load(path, allow_pickle=False) as z:
         d = {k: z[k] for k in z.files}
     d["stats"] = json.loads(str(d.get("stats", "{}")))
-    for k in ("t", "n", "n_synapses_total"):
+    for k in ("t", "n", "n_synapses_total", "step"):
         if k in d:
             d[k] = int(d[k])
+    if "done" in d:
+        d["done"] = bool(d["done"])
     return d
 
 
 def save_snapshot_dict(snap, path):
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     s = dict(snap)
-    s.pop("details", None)
-    s.pop("labels", None)
     stats = s.pop("stats", {})
     np.savez_compressed(path, stats=json.dumps(stats), **s)
 
@@ -75,9 +93,10 @@ def save_snapshot_dict(snap, path):
 # ---------------------------------------------------------------------------
 
 class LiveSource:
-    """Runs a Network in a daemon thread with a random driving input and
-    keeps the latest snapshot + a bounded history. The viewer never touches
-    the network except through `inspect()` (under the lock)."""
+    """A demo Network stepping in a daemon thread under a random driving
+    input. Keeps the latest snapshot and a bounded history."""
+
+    mode = "live"
 
     def __init__(self, dsna_cfg=None, seed=0, n_inputs=4):
         from .config import backfill_dsna_cfg
@@ -96,7 +115,7 @@ class LiveSource:
         self.paused = False
         self.history = deque(maxlen=200)
         self.latest = None
-        self.max_edges = 1500
+        self.max_edges = 800
         self._step_once = False
         self._x = rng.normal(size=n_inputs)
         self._stop = False
@@ -107,7 +126,7 @@ class LiveSource:
         k = 0
         while not self._stop:
             if self.paused and not self._step_once:
-                time.sleep(0.03)
+                time.sleep(0.05)
                 continue
             n = 1 if self._step_once else self.ticks_per_frame
             self._step_once = False
@@ -123,7 +142,10 @@ class LiveSource:
                 snap = self.net.snapshot(max_edges=self.max_edges)
             self.latest = snap
             self.history.append(snap)
-            time.sleep(0.01)
+            time.sleep(0.04)        # leave the GIL to the UI thread
+
+    def poll(self):
+        return self.latest
 
     def step(self):
         self._step_once = True
@@ -136,7 +158,39 @@ class LiveSource:
         self._stop = True
 
 
+class WatchSource:
+    """Follows the single live snapshot file a training run rewrites."""
+
+    mode = "watch"
+
+    def __init__(self, path):
+        self.path = path
+        self.mtime = None
+        self.latest = None
+        self.history = deque(maxlen=200)
+
+    def poll(self):
+        try:
+            m = os.stat(self.path).st_mtime_ns
+        except OSError:
+            return self.latest
+        if m != self.mtime:
+            try:
+                snap = load_snapshot(self.path)
+            except (OSError, ValueError, KeyError, EOFError):
+                return self.latest      # mid-replace; try again next poll
+            self.mtime = m
+            self.latest = snap
+            self.history.append(snap)
+        return self.latest
+
+    def stop(self):
+        pass
+
+
 class FileSource:
+    mode = "files"
+
     def __init__(self, folder):
         self.files = sorted(glob.glob(os.path.join(folder, "*.npz")))
         if not self.files:
@@ -151,6 +205,9 @@ class FileSource:
             self.cache[idx] = load_snapshot(self.files[idx])
         return self.cache[idx]
 
+    def stop(self):
+        pass
+
 
 # ---------------------------------------------------------------------------
 # Viewer
@@ -159,20 +216,26 @@ class FileSource:
 class Viewer:
     def __init__(self, root, source):
         self.root, self.src = root, source
-        self.live = isinstance(source, LiveSource)
-        root.title("DSNA network view")
+        self.mode = source.mode
+        root.title({"live": "DSNA network view - demo network",
+                    "watch": "DSNA network view - watching training",
+                    "files": "DSNA network view - snapshots"}[self.mode])
         root.configure(bg=BG)
         root.geometry("1280x820")
         self.selected = None
-        self.hist_pos = None          # None = follow live
-        self.labels = None
-        self.labels_t = -10 ** 9
+        self.hist_pos = None if self.mode != "files" else 0   # None = follow newest
+        self.pinned = None            # a snapshot opened from disk
+        self.labels, self.labels_at, self.labels_n = None, 0.0, -1
+        self.snap = None
+        self._img_item = None
         self.show = {k: tk.BooleanVar(value=True)
                      for k in ("synapses", "signals", "removed", "new")}
+        for v in self.show.values():
+            v.trace_add("write", lambda *_: self.redraw(full=False))
 
         bar = tk.Frame(root, bg=PANEL)
         bar.pack(side="top", fill="x")
-        if self.live:
+        if self.mode == "live":
             self.pause_btn = ttk.Button(bar, text="pause", command=self.toggle_pause)
             self.pause_btn.pack(side="left", padx=4, pady=4)
             ttk.Button(bar, text="step", command=self.src.step).pack(side="left", padx=2)
@@ -181,9 +244,9 @@ class Viewer:
             tk.Spinbox(bar, from_=1, to=200, width=4, textvariable=self.speed,
                        command=self._speed).pack(side="left")
         tk.Label(bar, text="max edges", bg=PANEL, fg=MUTED).pack(side="left", padx=(10, 2))
-        self.edge_cap = tk.IntVar(value=1500)
-        tk.Spinbox(bar, from_=0, to=20000, increment=250, width=6,
-                   textvariable=self.edge_cap).pack(side="left")
+        self.edge_cap = tk.IntVar(value=800)
+        tk.Spinbox(bar, from_=0, to=20000, increment=200, width=6, textvariable=self.edge_cap,
+                   command=lambda: self.redraw(full=False)).pack(side="left")
         for k, v in self.show.items():
             tk.Checkbutton(bar, text=k, variable=v, bg=PANEL, fg=TEXT, selectcolor=BG,
                            activebackground=PANEL).pack(side="left", padx=4)
@@ -195,6 +258,7 @@ class Viewer:
         self.canvas = tk.Canvas(body, bg=BG, highlightthickness=0)
         self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.bind("<Button-1>", self.on_click)
+        self.canvas.bind("<Configure>", lambda e: self.redraw(full=True))
         side = tk.Frame(body, bg=PANEL, width=340)
         side.pack(side="right", fill="y")
         side.pack_propagate(False)
@@ -208,19 +272,16 @@ class Viewer:
 
         foot = tk.Frame(root, bg=PANEL)
         foot.pack(side="bottom", fill="x")
-        self.hist_lbl = tk.Label(foot, text="live", bg=PANEL, fg=MUTED, width=18)
+        self.hist_lbl = tk.Label(foot, text="", bg=PANEL, fg=MUTED, width=22)
         self.hist_lbl.pack(side="left", padx=6)
-        self.slider = ttk.Scale(foot, from_=0, to=1, orient="horizontal",
-                                command=self.on_slide)
+        self.slider = ttk.Scale(foot, from_=0, to=1, orient="horizontal", command=self.on_slide)
         self.slider.pack(side="left", fill="x", expand=True, padx=6, pady=4)
-        if self.live:
-            ttk.Button(foot, text="follow live", command=self.follow).pack(side="right", padx=6)
-        else:
+        if self.mode == "files":
             self.slider.configure(to=max(1, len(self.src.files) - 1))
-            self.hist_pos = 0
-        self.snap = None
-        self.root.after(50, self.tick)
+        else:
+            ttk.Button(foot, text="follow newest", command=self.follow).pack(side="right", padx=6)
         root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.after(50, self.tick)
 
     # -- controls -----------------------------------------------------------
 
@@ -236,18 +297,18 @@ class Viewer:
 
     def follow(self):
         self.hist_pos = None
+        self.pinned = None
 
     def on_slide(self, val):
-        n = len(self.src.history) if self.live else len(self.src.files)
+        idx = int(round(float(val)))
+        if self.mode == "files":
+            self.hist_pos = idx
+            return
+        n = len(self.src.history)
         if n == 0:
             return
-        idx = int(round(float(val)))
-        if self.live:
-            self.slider.configure(to=max(1, n - 1))
-            if idx >= n - 1:
-                self.hist_pos = None
-                return
-        self.hist_pos = idx
+        self.slider.configure(to=max(1, n - 1))
+        self.hist_pos = None if idx >= n - 1 else idx
 
     def save(self):
         if self.snap is None:
@@ -261,45 +322,55 @@ class Viewer:
     def open_file(self):
         path = filedialog.askopenfilename(filetypes=[("snapshot", "*.npz")])
         if path:
-            if self.live:
+            if self.mode == "live":
                 self.src.paused = True
                 self.pause_btn.configure(text="resume")
-            self.hist_pos = -1
-            self.snap = load_snapshot(path)
-            self.render(self.snap)
+            self.pinned = load_snapshot(path)
 
     def close(self):
-        if self.live:
-            self.src.stop()
+        self.src.stop()
         self.root.destroy()
 
     # -- frame loop ---------------------------------------------------------
 
     def current(self):
-        if self.hist_pos == -1:
-            return self.snap
-        if self.live:
-            self.src.max_edges = max(0, int(self.edge_cap.get() or 0))
-            if self.hist_pos is None or not self.src.history:
-                return self.src.latest
-            return self.src.history[min(self.hist_pos, len(self.src.history) - 1)]
-        return self.src.get(self.hist_pos)
+        if self.pinned is not None:
+            return self.pinned
+        if self.mode == "files":
+            return self.src.get(self.hist_pos or 0)
+        latest = self.src.poll()
+        if self.mode == "live":
+            try:
+                self.src.max_edges = max(0, int(self.edge_cap.get() or 0))
+            except (tk.TclError, ValueError):
+                pass
+        if self.hist_pos is None or not self.src.history:
+            return latest
+        return self.src.history[min(self.hist_pos, len(self.src.history) - 1)]
 
     def tick(self):
         try:
             snap = self.current()
-            if snap is not None and (snap is not self.snap or not self.live):
+            if snap is not None and snap is not self.snap:
                 self.snap = snap
-                self.render(snap)
-            if self.live:
-                n = len(self.src.history)
-                self.hist_lbl.configure(text="live" if self.hist_pos is None
-                                        else f"history {self.hist_pos + 1}/{n}")
-            else:
-                self.hist_lbl.configure(text=f"file {self.hist_pos + 1}/{len(self.src.files)}")
+                self.redraw(full=False)
+            self._footer()
         except tk.TclError:
             return
-        self.root.after(120, self.tick)
+        self.root.after(100, self.tick)
+
+    def _footer(self):
+        if self.pinned is not None:
+            txt = "opened file"
+        elif self.mode == "files":
+            txt = f"file {(self.hist_pos or 0) + 1}/{len(self.src.files)}"
+        elif self.snap is None:
+            txt = "waiting for training..." if self.mode == "watch" else "starting..."
+        elif self.hist_pos is None:
+            txt = "newest" + (" (training done)" if self.snap.get("done") else "")
+        else:
+            txt = f"history {self.hist_pos + 1}/{len(self.src.history)}"
+        self.hist_lbl.configure(text=txt)
 
     # -- drawing ------------------------------------------------------------
 
@@ -307,89 +378,132 @@ class Viewer:
         w = max(50, self.canvas.winfo_width())
         h = max(50, self.canvas.winfo_height())
         m = 24
-        return (m + pos[:, 0] * (w - 2 * m), m + pos[:, 1] * (h - 2 * m))
+        return m + pos[:, 0] * (w - 2 * m), m + pos[:, 1] * (h - 2 * m)
 
     def _communities(self, snap):
-        if self.labels is None or abs(snap["t"] - self.labels_t) >= 2000 \
-                or len(self.labels) != snap["n"]:
+        now = time.monotonic()
+        if self.labels is None or self.labels_n != snap["n"] or \
+                now - self.labels_at >= COMMUNITY_EVERY_S:
             self.labels, _ = M.communities_from_edges(
-                snap["n"], snap["syn_pre"], snap["syn_post"], snap["syn_w"], iters=8)
-            self.labels_t = snap["t"]
+                snap["n"], snap["syn_pre"], snap["syn_post"], snap["syn_w"], iters=6)
+            self.labels_at, self.labels_n = now, snap["n"]
         return self.labels
 
-    def render(self, snap):
+    def redraw(self, full=False):
+        """Draw the frame into one Pillow image and show it as a single canvas
+        item. Tk repaints thousands of separate canvas items far more slowly
+        (~130 ms/frame at 1,000 neurons + 800 synapses) than Pillow draws
+        them into a bitmap."""
+        snap = self.snap
+        if snap is None:
+            return
         c = self.canvas
-        c.delete("all")
+        W, H = max(50, c.winfo_width()), max(50, c.winfo_height())
         n, t = snap["n"], snap["t"]
         x, y = self._xy(np.asarray(snap["pos"], np.float64))
         self._x, self._y = x, y
+        self._r = r = 3 if n > 1500 else 4 if n > 500 else 6
         inh = np.asarray(snap["inhibitory"], bool)
         labels = self._communities(snap)
-        n_lab = int(labels.max()) + 1 if labels.size else 1
-        r = 3 if n > 1500 else 4 if n > 500 else 6
-        self._r = r
+        try:
+            cap = max(0, int(self.edge_cap.get() or 0))
+        except (tk.TclError, ValueError):
+            cap = 0
 
-        cap = max(0, int(self.edge_cap.get() or 0))
+        img = Image.new("RGB", (W, H), BG)
+        d = ImageDraw.Draw(img)
+
+        # synapses with arrowheads at the target's rim
         if self.show["synapses"].get() and cap:
-            pre, post = snap["syn_pre"][:cap], snap["syn_post"][:cap]
-            w, born = snap["syn_w"][:cap], snap["syn_born"][:cap]
-            sel = self.selected
-            for p, q, ww, b in zip(pre.tolist(), post.tolist(), w.tolist(), born.tolist()):
-                if sel is not None and sel not in (p, q):
-                    continue
-                recent = self.show["new"].get() and t - b < RECENT_TICKS and b > 0
-                col = NEW if recent else (INH if inh[p] else EXC)
-                c.create_line(x[p], y[p], x[q], y[q], fill=col, width=max(0.5, 2.5 * ww),
-                              arrow="last", arrowshape=(6, 7, 2))
-        if self.show["removed"].get() and len(snap["removed"]):
-            for tr, p, q in np.asarray(snap["removed"]).reshape(-1, 3).tolist():
-                if t - tr < RECENT_TICKS:
-                    c.create_line(x[p], y[p], x[q], y[q], fill=GONE, dash=(3, 3), arrow="last",
-                                  arrowshape=(5, 6, 2))
-        if self.show["signals"].get() and len(snap["ev_pre"]):
-            fr = np.clip(np.asarray(snap["ev_frac"], np.float64), 0, 1)
-            ex = x[snap["ev_pre"]] + fr * (x[snap["ev_post"]] - x[snap["ev_pre"]])
-            ey = y[snap["ev_pre"]] + fr * (y[snap["ev_post"]] - y[snap["ev_pre"]])
-            for a, b in zip(ex.tolist(), ey.tolist()):
-                c.create_oval(a - 2, b - 2, a + 2, b + 2, fill=SIG, outline="")
+            pre = np.asarray(snap["syn_pre"][:cap])
+            post = np.asarray(snap["syn_post"][:cap])
+            width = np.clip(np.round(2.5 * np.asarray(snap["syn_w"][:cap])), 1, 3).astype(int)
+            born = np.asarray(snap["syn_born"][:cap])
+            recent = ((t - born < RECENT_TICKS) & (born > 0)) if self.show["new"].get() \
+                else np.zeros(len(pre), bool)
+            kind = np.where(recent, 2, np.where(inh[pre], 1, 0))
+            if self.selected is not None:
+                keep = (pre == self.selected) | (post == self.selected)
+                pre, post, width, kind = pre[keep], post[keep], width[keep], kind[keep]
+            # draw new (green) last so they stay visible
+            order = np.argsort(kind == 2, kind="stable")
+            pre, post, width, kind = pre[order], post[order], width[order], kind[order]
+            x0, y0, x1, y1 = x[pre], y[pre], x[post], y[post]
+            dx, dy = x1 - x0, y1 - y0
+            L = np.maximum(np.hypot(dx, dy), 1e-6)
+            ux, uy = dx / L, dy / L
+            tipx, tipy = x1 - ux * (r + 1), y1 - uy * (r + 1)
+            bx, by = tipx - ux * 7, tipy - uy * 7
+            px, py = -uy * 3, ux * 3
+            cols = (EXC, INH, NEW)
+            seg = np.column_stack([x0, y0, tipx, tipy]).tolist()
+            tri = np.column_stack([tipx, tipy, bx + px, by + py, bx - px, by - py]).tolist()
+            for sg, tr, w_, k in zip(seg, tri, width.tolist(), kind.tolist()):
+                col = cols[k]
+                d.line(sg, fill=col, width=w_)
+                d.polygon(tr, fill=col)
 
-        v = np.clip(np.asarray(snap["v_rel"], np.float64), 0, 1)
-        spiked = set(np.asarray(snap["spike_n"]).tolist())
-        for i in range(n):
-            col = _rgb(_hue(int(labels[i]), n_lab), 0.55, 0.25 + 0.75 * v[i])
-            shape = c.create_rectangle if inh[i] else c.create_oval
-            shape(x[i] - r, y[i] - r, x[i] + r, y[i] + r, fill=col,
-                  outline="#ffffff" if i in spiked else "",
-                  width=2 if i in spiked else 0)
+        rem = np.asarray(snap["removed"]).reshape(-1, 3)
+        if self.show["removed"].get():
+            for _, p, q in rem[t - rem[:, 0] < RECENT_TICKS].tolist():
+                d.line((x[p], y[p], x[q], y[q]), fill=GONE, width=1)
+
+        if self.show["signals"].get() and len(snap["ev_pre"]):
+            ep = np.asarray(snap["ev_pre"])[:MAX_SIGNALS]
+            eq = np.asarray(snap["ev_post"])[:MAX_SIGNALS]
+            fr = np.clip(np.asarray(snap["ev_frac"], np.float64)[:MAX_SIGNALS], 0, 1)
+            ex, ey = x[ep] + fr * (x[eq] - x[ep]), y[ep] + fr * (y[eq] - y[ep])
+            for a, b in zip(ex.tolist(), ey.tolist()):
+                d.ellipse((a - 2, b - 2, a + 2, b + 2), fill=SIG)
+
+        lvl = np.round(np.clip(np.asarray(snap["v_rel"], np.float64), 0, 1)
+                       * (LEVELS - 1)).astype(int).tolist()
+        spiked = np.zeros(n, bool)
+        sn = np.asarray(snap["spike_n"], np.int64)
+        spiked[sn[sn < n]] = True
+        for i, (xi, yi, li, vi, hi, sp) in enumerate(zip(
+                x.tolist(), y.tolist(), labels.tolist(), lvl, inh.tolist(), spiked.tolist())):
+            box = (xi - r, yi - r, xi + r, yi + r)
+            (d.rectangle if hi else d.ellipse)(box, fill=_colour(li, vi),
+                                               outline="#ffffff" if sp else None,
+                                               width=2 if sp else 0)
         if self.selected is not None and self.selected < n:
-            s = self.selected
-            c.create_oval(x[s] - r - 4, y[s] - r - 4, x[s] + r + 4, y[s] + r + 4,
-                          outline=SIG, width=2)
-            self.show_info(s, snap)
+            s_ = self.selected
+            d.ellipse((x[s_] - r - 4, y[s_] - r - 4, x[s_] + r + 4, y[s_] + r + 4),
+                      outline=SIG, width=2)
+            self.show_info(s_, snap)
+
+        self._photo = ImageTk.PhotoImage(img)
+        if getattr(self, "_img_item", None) is None or full:
+            c.delete("all")
+            self._img_item = c.create_image(0, 0, anchor="nw", image=self._photo)
+        else:
+            c.itemconfigure(self._img_item, image=self._photo)
 
         st = snap.get("stats", {})
         rate = np.asarray(snap["rate"], np.float64)
+        step = f"training step {snap['step']:,}\n" if "step" in snap else ""
         self.stats_lbl.configure(text=(
-            f"t = {t:,} ticks\nneurons {n:,}   synapses {snap['n_synapses_total']:,}\n"
+            f"{step}t = {t:,} ticks\nneurons {n:,}   synapses {snap['n_synapses_total']:,}\n"
             f"drawn edges {min(cap, len(snap['syn_pre'])):,}   signals {len(snap['ev_pre'])}\n"
-            f"mean rate {rate.mean():.4f}/tick   spiking now {len(spiked)}\n"
-            f"communities {n_lab}\n"
+            f"mean rate {rate.mean():.4f}/tick   spiking now {int(spiked.sum())}\n"
+            f"communities {int(labels.max()) + 1 if labels.size else 0}\n"
             f"formed {st.get('formed', 0):,}   pruned {st.get('pruned', 0):,}\n"
             f"spikes {st.get('spikes', 0):,}   saturation {st.get('saturation_events', 0)}"))
 
     def on_click(self, ev):
-        if self.snap is None:
+        if self.snap is None or not hasattr(self, "_x"):
             return
         d = (self._x - ev.x) ** 2 + (self._y - ev.y) ** 2
         i = int(np.argmin(d))
         self.selected = None if (d[i] > (self._r + 6) ** 2 or i == self.selected) else i
-        self.render(self.snap)
+        self.redraw()
         if self.selected is None:
             self.info.delete("1.0", "end")
 
     def show_info(self, i, snap):
         lines = []
-        if self.live and self.hist_pos is None:
+        if self.mode == "live" and self.hist_pos is None and self.pinned is None:
             nv = self.src.inspect(i)
             lines += [f"neuron {nv.id}  ({'inhibitory' if nv.inhibitory else 'excitatory'})",
                       f"v {nv.v:+.3f} / theta {nv.threshold:.3f}",
@@ -407,7 +521,7 @@ class Viewer:
             lines += [f"neuron {i}  ({'inhibitory' if snap['inhibitory'][i] else 'excitatory'})",
                       f"v/theta {float(snap['v_rel'][i]):+.3f}  theta {float(snap['theta'][i]):.3f}",
                       f"rate {float(snap['rate'][i]):.4f}/tick",
-                      "(snapshot: only the strongest drawn edges are stored)", "", "OUT"]
+                      "(snapshot: only the strongest synapses are stored)", "", "OUT"]
             lines += [f"   -> {int(q):>6}  {float(ww):6.3f}  {int(d):>3}"
                       for p, q, ww, d in zip(pre, post, w, dl) if p == i]
             lines += ["", "IN"]
@@ -417,8 +531,13 @@ class Viewer:
         self.info.insert("1.0", "\n".join(lines))
 
 
-def launch(dsna_cfg=None, snapshots=None, seed=0):
+def launch(dsna_cfg=None, snapshots=None, seed=0, watch=None):
     root = tk.Tk()
-    src = FileSource(snapshots) if snapshots else LiveSource(dsna_cfg, seed=seed)
+    if watch:
+        src = WatchSource(watch)
+    elif snapshots:
+        src = FileSource(snapshots)
+    else:
+        src = LiveSource(dsna_cfg, seed=seed)
     Viewer(root, src)
     root.mainloop()

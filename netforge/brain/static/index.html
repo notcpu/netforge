@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSNA Brain</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7' fill='%236ea8ff'/%3E%3C/svg%3E">
+<script type="importmap">
+{ "imports": {
+    "three": "/static/vendor/three/build/three.module.js",
+    "three/addons/": "/static/vendor/three/examples/jsm/" } }
+</script>
+<script>window.BRAIN_TOKEN = "__BRAIN_TOKEN__";</script>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<header id="top" class="glass">
+  <div class="brand"><span class="logo"></span>DSNA&nbsp;Brain</div>
+  <div id="file-name" class="file-name">no file open</div>
+  <div id="chips" class="chips"></div>
+  <button id="btn-open" class="btn">Open…</button>
+</header>
+
+<aside id="left" class="glass panel">
+  <h3>Regions <span class="hint">hover or click</span></h3>
+  <div id="regions"></div>
+  <div id="region-note" class="note"></div>
+  <button id="btn-regroup" class="btn ghost small" title="Recompute regions and layout from the current state">Re-group</button>
+</aside>
+
+<aside id="right" class="glass panel">
+  <section id="input-card">
+    <h3>Input</h3>
+    <div id="input-fields"></div>
+    <div class="row">
+      <button id="btn-send" class="btn primary">Send ▶</button>
+      <button id="btn-random" class="btn ghost" title="Send a random value">Random</button>
+    </div>
+    <div id="drive-cap" class="note hidden">encoded input: how hard each input channel is driven</div>
+    <div id="drive" class="drive"></div>
+    <div id="view-only" class="note hidden"></div>
+  </section>
+  <section id="output-card">
+    <h3>Output <span id="out-state" class="hint"></span></h3>
+    <div id="out-value" class="out-value">–</div>
+    <div id="out-sub" class="out-sub"></div>
+    <canvas id="spark" width="300" height="70"></canvas>
+    <div id="out-bars"></div>
+  </section>
+  <div id="warning" class="note warn hidden"></div>
+</aside>
+
+<footer id="bottom" class="glass">
+  <button id="btn-play" class="icon" title="Play / pause (space)">❚❚</button>
+  <button id="btn-replay" class="icon" title="Replay">↺</button>
+  <div class="timeline">
+    <input id="scrub" type="range" min="0" max="0" value="0" step="0.01">
+    <div id="tick-label" class="tick-label">idle</div>
+  </div>
+  <div class="speed">
+    <label>speed</label>
+    <input id="speed" type="range" min="0" max="1000" value="430">
+    <span id="speed-label"></span>
+  </div>
+  <div class="toggles">
+    <label><input type="checkbox" id="t-edges" checked> synapses</label>
+    <label><input type="checkbox" id="t-signals" checked> signals</label>
+    <label><input type="checkbox" id="t-shell" checked> brain</label>
+    <label><input type="checkbox" id="t-glow" checked> glow</label>
+    <label><input type="checkbox" id="t-rotate"> rotate</label>
+  </div>
+</footer>
+
+<div id="tip" class="tip glass hidden"></div>
+
+<div id="picker" class="modal hidden">
+  <div class="glass sheet">
+    <div class="sheet-head">
+      <h2>Open a network</h2>
+      <button id="picker-close" class="icon">✕</button>
+    </div>
+    <p class="note">A trained <b>checkpoint (.pt)</b> is interactive: you can send it inputs.
+      A <b>snapshot (.npz)</b> is a picture of the network during training; <i>_live.npz</i>
+      files follow a run that is still training.</p>
+    <div class="row"><input id="picker-path" type="text" placeholder="or paste a full path to a .pt / .npz">
+      <button id="picker-go" class="btn primary">Open</button></div>
+    <div id="picker-list"></div>
+  </div>
+</div>
+
+<div id="loading" class="loading hidden"><div class="spinner"></div><div id="loading-text">loading…</div></div>
+<div id="toast" class="toast hidden"></div>
+
+<script type="module" src="/static/js/main.js"></script>
+</body>
+</html>

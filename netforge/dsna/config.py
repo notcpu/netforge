@@ -13,11 +13,16 @@ RESET_MODES = ("reset", "subtract")
 ENCODERS = ("rate", "population", "current")
 DECODER_FEATURES = ("counts", "counts+potential")
 STDP_MODES = ("direct", "reward")
+BACKENDS = ("auto", "event", "torch")
+SOLVERS = ("ridge", "sgd")
+SCALING_MODES = ("cap", "both")
 
 
 def default_dsna_cfg():
     return {
         "n_neurons": 400,
+        "backend": "auto",               # auto (torch on a CUDA GPU, else event) | event | torch
+        "device": "auto",                # torch backend: auto | cuda | cpu
         "dt": 1.0,                       # ms per tick (only scales tau_m)
         "space_dims": 2,                 # positions in [0,1]^d - a metric, not layers
         "inhibitory_fraction": 0.2,
@@ -71,6 +76,9 @@ def default_dsna_cfg():
                             "eta": 0.01, "tau_rate": 1000.0,
                             "theta_min": 0.3, "theta_max": 5.0,
                             "interval": 20},
+            # caps each neuron's summed excitatory input (stops STDP runaway)
+            "scaling": {"enabled": True, "target_in": 0.0, "eta": 0.5,
+                        "interval": 100, "mode": "cap"},
         },
 
         "structural": {
@@ -106,13 +114,20 @@ def default_dsna_cfg():
             "reset_between": True,       # clear membrane state between samples
             "readout_fraction": 1.0,
             "features": "counts+potential",
-            "readout_lr": 0.05,
+            "readout_lr": 0.05,          # classification (softmax SGD)
+            "readout_lr_regression": 0.5,  # regression (normalised step, 0-1)
             "readout_l2": 1e-4,
+            "readout_solver": "ridge",   # ridge (exact least squares, refit) | sgd
+            "ridge_every": 10,           # steps between ridge refits
+            "ridge_rows": 2048,          # max training rows used per refit
+            "holdout": 0.15,             # rows held out for eval when the data has no split
         },
 
         "log": {
             "stats_every": 10,           # steps between structural stats
             "snapshot_every": 0,         # steps between viz snapshots (0=off)
+            "live_view": False,          # write <checkpoint>_live.npz while training
+            "live_every_s": 0.5,         # at most this often (wall-clock seconds)
             "metrics_file": True,        # <checkpoint>.dsna.jsonl
         },
     }
@@ -213,7 +228,25 @@ def validate_dsna_cfg(cfg):
     if int(_num(s["max_new_per_step"], -1)) < 0:
         errs.append("dsna.structural.max_new_per_step must be >= 0")
 
+    if c.get("backend") not in BACKENDS:
+        errs.append(f"dsna.backend must be one of {BACKENDS}")
+    if str(c.get("device", "auto")).split(":")[0] not in ("auto", "cuda", "cpu"):
+        errs.append("dsna.device must be auto, cuda or cpu")
+    scl = c["learning"]["scaling"]
+    if scl.get("mode") not in SCALING_MODES:
+        errs.append(f"dsna.learning.scaling.mode must be one of {SCALING_MODES}")
+    if not 0 < _num(scl["eta"], 0) <= 1:
+        errs.append("dsna.learning.scaling.eta must be in (0, 1]")
+    if int(_num(scl["interval"], 0)) < 1:
+        errs.append("dsna.learning.scaling.interval must be >= 1")
+
     io = c["io"]
+    if io.get("readout_solver") not in SOLVERS:
+        errs.append(f"dsna.io.readout_solver must be one of {SOLVERS}")
+    if int(_num(io["ridge_every"], 0)) < 1 or int(_num(io["ridge_rows"], 0)) < 2:
+        errs.append("dsna.io.ridge_every must be >= 1 and ridge_rows >= 2")
+    if not 0 <= _num(io["holdout"], -1) < 0.9:
+        errs.append("dsna.io.holdout must be in [0, 0.9)")
     if io.get("encoder") not in ENCODERS:
         errs.append(f"dsna.io.encoder must be one of {ENCODERS}")
     if io.get("features") not in DECODER_FEATURES:
@@ -226,6 +259,9 @@ def validate_dsna_cfg(cfg):
         errs.append("dsna.io.input_fanout must be in [1, n_neurons]")
     if not 0 < _num(io["readout_fraction"], 0) <= 1:
         errs.append("dsna.io.readout_fraction must be in (0, 1]")
+    if not 0 < _num(io["readout_lr_regression"], 0) < 1:
+        errs.append("dsna.io.readout_lr_regression must be in (0, 1); "
+                    "it is the fraction of the error corrected per step")
     if not 0 < _num(io["max_rate"], 0) <= 1:
         errs.append("dsna.io.max_rate must be in (0, 1]")
     return errs

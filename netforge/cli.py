@@ -14,7 +14,7 @@ Subcommands:
   fit          what batch/context fits on this machine
   device       what hardware was detected
   ckpt         inspect a checkpoint
-  dsna         spiking-network tools: exp | bench | viz | info (docs/DSNA.md)
+  dsna         spiking-network tools: exp | bench | viz | brain | test | info (docs/DSNA.md)
 """
 
 import argparse
@@ -231,7 +231,39 @@ def cmd_dsna(args):
     if action == "viz":
         from .dsna.viz import launch
         run = _apply_overrides(_load(args.config), args.set) if args.config or args.set else None
-        launch(run["dsna"] if run else None, snapshots=args.snapshots, seed=args.seed)
+        launch(run["dsna"] if run else None, snapshots=args.snapshots, seed=args.seed,
+               watch=args.watch)
+        return 0
+    if action == "brain":
+        from .brain.launch import main as brain_main
+        return brain_main(([args.file] if args.file else []) + (["--no-browser"] if args.no_browser else []))
+    if action == "test":
+        from .dsna.predict import Predictor, format_rows
+        ckpt = args.checkpoint or _load(args.config)["runtime"]["checkpoint"]
+        pr = Predictor(ckpt, repeats=args.repeats)
+        print(f"{ckpt}: step {pr.step}, {pr.model.net.n:,} neurons, {pr.kind}, "
+              f"{pr.n_features} input(s), {pr.repeats} presentation(s) per answer")
+        if args.input:
+            rows = []
+            for s in args.input:
+                x = [float(v) for v in s.split(",")]
+                p, spread = pr.predict(x)
+                rows.append({"input": x, "target": float("nan"), "prediction": p,
+                             "spread": spread})
+            for r in rows:
+                x = ",".join(f"{v:g}" for v in r["input"])
+                extra = (f"  (rounded {round(r['prediction'])}, spread +-{r['spread']:.2f})"
+                         if pr.kind != "classification" else f"  ({r['spread']:.0%} of votes)")
+                print(f"  {x} -> {r['prediction']:.3f}{extra}" if pr.kind != "classification"
+                      else f"  {x} -> class {r['prediction']}{extra}")
+        if args.csv:
+            rows, summary = pr.score_csv(args.csv, target=args.target or "")
+            print(format_rows(rows, pr.kind))
+            print("\n" + "  ".join(f"{k} {v:.3f}" if isinstance(v, float) else f"{k} {v}"
+                                   for k, v in summary.items()))
+        if not args.input and not args.csv:
+            print("give --input VALUE (repeatable) and/or --csv PATH")
+            return 1
         return 0
     if action == "info":
         run = _apply_overrides(_load(args.config), args.set)
@@ -322,7 +354,21 @@ def build_parser():
     v.add_argument("--config")
     v.add_argument("--set", action="append")
     v.add_argument("--snapshots", metavar="DIR", help="browse .npz snapshots from training")
+    v.add_argument("--watch", metavar="FILE",
+                   help="follow a training run's <checkpoint>_live.npz")
     v.add_argument("--seed", type=int, default=0)
+    br = dsub.add_parser("brain", help="3D brain viewer in the browser (same as brain.py)")
+    br.add_argument("file", nargs="?", help=".pt checkpoint or .npz snapshot")
+    br.add_argument("--no-browser", action="store_true")
+    te = dsub.add_parser("test", help="ask a trained DSNA checkpoint for answers")
+    te.add_argument("--checkpoint", help="default: runtime.checkpoint of --config / defaults")
+    te.add_argument("--config")
+    te.add_argument("--input", action="append", metavar="VALUES",
+                    help="one input row, comma-separated if several features; repeatable")
+    te.add_argument("--csv", help="score every row of this CSV")
+    te.add_argument("--target", help="CSV target column (default: last)")
+    te.add_argument("--repeats", type=int, default=3,
+                    help="presentations averaged per answer (encoders are stochastic)")
     i = dsub.add_parser("info", help="validate a dsna config and print estimates")
     i.add_argument("--config")
     i.add_argument("--set", action="append")

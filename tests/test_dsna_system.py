@@ -184,6 +184,22 @@ class TestIO(unittest.TestCase):
             rd.update(X[b], y[b])
         self.assertGreater(rd.evaluate(X, y)["acc"], 0.95)
 
+    def test_regression_readout_stable_with_many_features(self):
+        """2,000 correlated features made the plain SGD step diverge for MSE
+        (loss 1e88 by step 30). The normalised step must stay bounded and fit."""
+        rng = np.random.default_rng(0)
+        x = rng.normal(size=(500, 1))
+        F = np.tanh(x @ rng.normal(size=(1, 2000)) + rng.normal(0, 0.1, (500, 2000)))
+        y = 2 * x[:, 0] + 0.5
+        for lr in (0.05, 0.5, 0.9):
+            rd = Readout(np.arange(1000), 1, "regression", lr=lr)
+            losses = []
+            for _ in range(300):
+                b = rng.integers(0, 500, 16)
+                losses.append(rd.update(F[b], y[b]))
+            self.assertTrue(np.isfinite(losses).all(), lr)
+            self.assertLess(np.mean(losses[-20:]), 0.5 * np.mean(losses[:5]), lr)
+
     def test_present_counts(self):
         net = quiet_net(4)
         net.connect(0, 1, 1.0, 1)
